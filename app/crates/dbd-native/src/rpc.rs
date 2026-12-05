@@ -1,0 +1,368 @@
+use crate::collector::{run_auth_helper, run_collect_cycle, sync_community_pending};
+use crate::state::{AppState, UiAction};
+use dbd_community::cleanup_legacy_session_file;
+use dbd_core::models::MatchQuery;
+use dbd_core::{OverlaySettingsUpdate, PublicSettings};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+#[derive(Debug, Deserialize)]
+pub struct RpcPayload {
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn arg_i64(args: &Value, key: &str, default: i64) -> i64 {
+    args.get(key).and_then(|v| v.as_i64()).unwrap_or(default)
+}
+
+pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<Value> {
+    let args = &req.args;
+    match req.cmd.as_str() {
+        // Window / Overlay
+        "hide_overlay" => {
+            let _ = state.ui_action_tx.send(UiAction::HideUi);
+            Ok(Value::Null)
+        }
+        "toggle_size" => {
+            let next = !state.compact.load(Ordering::Acquire);
+            state.compact.store(next, Ordering::Release);
+            let _ = state.ui_action_tx.send(UiAction::ToggleCompact);
+            Ok(json!(next))
+        }
+        "toggle_clicks" => Ok(json!(false)),
+        "get_overlay_settings" => {
+            let cfg = state.config.lock().await;
+            Ok(serde_json::to_value(PublicSettings::from(&*cfg))?)
+        }
+        "save_overlay_settings" => {
+            let patch: OverlaySettingsUpdate = serde_json::from_value(
+                args.get("settings").cloned().unwrap_or_else(|| json!({})),
+            )?;
+            let pub_settings = {
+                let mut cfg = state.config.lock().await;
+                cfg.apply_update(patch);
+                cfg.save(&state.paths.config_path())?;
+                PublicSettings::from(&*cfg)
+            };
+            state.collect_notify.notify_one();
+            Ok(serde_json::to_value(pub_settings)?)
+        }
+        "show_map_preview_cmd" => Ok(json!(false)),
+        "map_check_status" => Ok(json!({ "running": false, "available": false })),
+
+        // BHVR Auth & Collector
+        "collector_status" => Ok(serde_json::to_value(&*state.collector_status.read().await)?),
+        "show_login" => {
+            if !state.auth_busy.swap(true, Ordering::AcqRel) {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    {
+                        let mut cs = st.collector_status.write().await;
+                        cs.message = "Aguardando login oficial BHVR...".to_string();
+                        st.emit("collector-status", serde_json::to_value(&*cs).unwrap_or(Value::Null));
+                    }
+                    let res = run_auth_helper(false).await;
+                    st.auth_busy.store(false, Ordering::Release);
+                    match res {
+                        Ok(val) => {
+                            {
+                                let mut cfg = st.config.lock().await;
+                                cfg.auth_store = Some(val);
+                                let _ = cfg.save(&st.paths.config_path());
+                            }
+                            run_collect_cycle(&st, false).await;
+                        }
+                        Err(e) => {
+                            let mut cs = st.collector_status.write().await;
+                            cs.message = format!("Login cancelado: {e}");
+                            st.emit("collector-status", serde_json::to_value(&*cs).unwrap_or(Value::Null));
+                        }
+                    }
+                });
+            }
+            Ok(Value::Null)
+        }
+        "finish_login" | "collect_now" => {
+            let snap = run_collect_cycle(&state, false).await;
+            Ok(serde_json::to_value(snap)?)
+        }
+        "clear_login" => {
+            {
+                let mut cfg = state.config.lock().await;
+                cfg.auth_store = None;
+                let _ = cfg.save(&state.paths.config_path());
+            }
+            let mut cs = state.collector_status.write().await;
+            cs.logged_in = false;
+            cs.message = "Desconectado da conta BHVR.".to_string();
+            state.emit("collector-status", serde_json::to_value(&*cs).unwrap_or(Value::Null));
+            Ok(Value::Null)
+        }
+
+        // Analytics & Stats
+        "get_overview" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_overview()?)?)
+        }
+        "get_session_stats" => {
+            let hours = arg_i64(args, "hours", 24);
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_session_stats(hours)?)?)
+        }
+        "get_trends" => {
+            let gran = arg_str(args, "granularity").unwrap_or("day");
+            let days = args.get("days").and_then(|v| v.as_i64());
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_trends(gran, days)?)?)
+        }
+        "get_activity_heatmap" => {
+            let days = arg_i64(args, "days", 180);
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_activity_heatmap(days)?)?)
+        }
+        "get_kill_distribution" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_kill_distribution()?)?)
+        }
+        "get_builds" => {
+            let role = arg_str(args, "role").unwrap_or("all");
+            let min_matches = arg_i64(args, "minMatches", 1).max(1) as usize;
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_builds(role, min_matches)?)?)
+        }
+        "get_matchups" => {
+            let mode = arg_str(args, "mode").unwrap_or("killer_x_map");
+            let min_matches = arg_i64(args, "minMatches", 1).max(1) as usize;
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_matchups(mode, min_matches)?)?)
+        }
+        "get_killers" => {
+            let global = arg_bool(args, "global", false);
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_killers(global)?)?)
+        }
+        "get_maps" => {
+            let global = arg_bool(args, "global", false);
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_maps(global)?)?)
+        }
+        "get_perks" => {
+            let scope = arg_str(args, "scope").unwrap_or("all");
+            let global = arg_bool(args, "global", false);
+            let period = arg_str(args, "period").unwrap_or("all-time");
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_perks(scope, global, period)?)?)
+        }
+        "get_characters" => {
+            let role = arg_str(args, "role").unwrap_or("all");
+            let period = arg_str(args, "period").unwrap_or("all-time");
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_characters(role, period)?)?)
+        }
+        "get_official_sections" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_official_sections()?)?)
+        }
+        "get_top_characters" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_top_characters()?)?)
+        }
+        "get_assets" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.load_asset_catalog()?)?)
+        }
+        "inspect_entity" => {
+            let kind = arg_str(args, "kind").unwrap_or("killer");
+            let value = arg_str(args, "value").unwrap_or("");
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.inspect_entity(kind, value)?)?)
+        }
+
+        // Matches & Notes & Search
+        "query_matches" => {
+            let query: MatchQuery = serde_json::from_value(
+                args.get("query").cloned().unwrap_or_else(|| json!({})),
+            )?;
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.query_matches(&query)?)?)
+        }
+        "get_filter_facets" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_filter_facets()?)?)
+        }
+        "global_search" => {
+            let query = arg_str(args, "query").unwrap_or("");
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.global_search(query)?)?)
+        }
+        "save_match_note" => {
+            let match_id = arg_str(args, "matchId").unwrap_or("");
+            let note = arg_str(args, "note").unwrap_or("");
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let mut db = state.db.lock().unwrap();
+            let saved = db.upsert_match_note(match_id, note, &tags)?;
+            Ok(serde_json::to_value(saved)?)
+        }
+
+        // Wiki
+        "get_wiki_catalog" => {
+            let refresh = arg_bool(args, "refresh", false);
+            let data = if refresh {
+                state.wiki.refresh(true).await
+            } else {
+                state.wiki.get_data().await
+            };
+            Ok(serde_json::to_value(data)?)
+        }
+        "search_wiki" => {
+            let query = arg_str(args, "query").unwrap_or("");
+            let kind = arg_str(args, "kind");
+            let role = arg_str(args, "role");
+            let limit = arg_i64(args, "limit", 100).max(1) as usize;
+            let items = state.wiki.search(query, kind, role, limit).await;
+            Ok(serde_json::to_value(items)?)
+        }
+        "translate_wiki_item" => {
+            let kind = arg_str(args, "kind").unwrap_or("perk");
+            let id = arg_str(args, "id").unwrap_or("");
+            let name = arg_str(args, "name").unwrap_or("");
+            let desc = arg_str(args, "description").unwrap_or("");
+            if let Ok(Some((n, d))) = state.db.lock().unwrap().get_wiki_translation(kind, id, "pt-br") {
+                return Ok(json!({ "name": n, "description": d, "cached": true }));
+            }
+            let (n, d) = state.wiki.translate_to_pt(name, desc).await?;
+            let _ = state
+                .db
+                .lock()
+                .unwrap()
+                .save_wiki_translation(kind, id, "pt-br", &n, &d);
+            Ok(json!({ "name": n, "description": d, "cached": false }))
+        }
+
+        // Community D1
+        "community_status" => Ok(serde_json::to_value(&*state.community_status.read().await)?),
+        "community_stats" => Ok(state.community.fetch_community_stats(false).await),
+        "set_community_opt_in" => {
+            let enabled = arg_bool(args, "enabled", false);
+            {
+                let mut cfg = state.config.lock().await;
+                cfg.community_opt_in = enabled;
+                let _ = cfg.save(&state.paths.config_path());
+            }
+            {
+                let mut cs = state.community_status.write().await;
+                cs.enabled = enabled;
+                cs.message = if enabled {
+                    "Contribuição ativada.".to_string()
+                } else {
+                    "Contribuição desativada.".to_string()
+                };
+                state.emit("community-status", serde_json::to_value(&*cs).unwrap_or(Value::Null));
+            }
+            if enabled {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let _ = sync_community_pending(&st).await;
+                });
+            }
+            Ok(serde_json::to_value(&*state.community_status.read().await)?)
+        }
+        "link_community_email" => {
+            let email = arg_str(args, "email").unwrap_or("");
+            let res = state.community.link_email(email).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "recover_community_account" => {
+            let email = arg_str(args, "email").unwrap_or("");
+            let res = state.community.recover_account(email).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "restore_community_matches" => {
+            let (matches, count, msg) = state.community.restore_user_matches().await?;
+            let inserted = state
+                .db
+                .lock()
+                .unwrap()
+                .ingest_matches(&matches)
+                .map(|r| r.inserted)
+                .unwrap_or(0);
+            state.emit("data-changed", json!({ "inserted": inserted }));
+            Ok(json!({ "restored": count, "inserted": inserted, "message": msg }))
+        }
+        "get_cloud_backup_summary" => {
+            let sum = state.community.get_backup_summary(true).await;
+            Ok(serde_json::to_value(sum)?)
+        }
+
+        // Maintenance & Export
+        "get_db_stats" => {
+            let db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.get_db_stats(&state.paths)?)?)
+        }
+        "create_manual_backup" => {
+            let db = state.db.lock().unwrap();
+            let path = db.create_manual_backup(&state.paths)?;
+            Ok(json!(path.display().to_string()))
+        }
+        "compact_database" => {
+            let mut db = state.db.lock().unwrap();
+            Ok(serde_json::to_value(db.compact_database()?)?)
+        }
+        "cleanup_community_session" => {
+            let mut db = state.db.lock().unwrap();
+            let (before, after, imported) =
+                cleanup_legacy_session_file(&state.paths.community_session_path(), &mut db)?;
+            Ok(json!({ "beforeBytes": before, "afterBytes": after, "importedKeys": imported }))
+        }
+        "export_matches" => {
+            let query: MatchQuery = serde_json::from_value(
+                args.get("query").cloned().unwrap_or_else(|| json!({})),
+            )?;
+            let format = arg_str(args, "format").unwrap_or("csv");
+            let ext = if format == "json" { "json" } else { "csv" };
+            let out_path = rfd::AsyncFileDialog::new()
+                .set_file_name(format!("dbd_matches.{ext}"))
+                .save_file()
+                .await
+                .map(|f| f.path().to_path_buf())
+                .ok_or_else(|| anyhow::anyhow!("Exportação cancelada"))?;
+            let db = state.db.lock().unwrap();
+            let count = if ext == "json" {
+                db.export_matches_json(&query, &out_path)?
+            } else {
+                db.export_matches_csv(&query, &out_path)?
+            };
+            Ok(json!({ "path": out_path.display().to_string(), "count": count }))
+        }
+        "clear_image_cache" => {
+            let cleared = state.image_cache.clear()?;
+            Ok(json!(cleared))
+        }
+
+        // Updater (lightweight stub reporting current version)
+        "updater_status" | "check_updates_cmd" => Ok(json!({
+            "currentVersion": env!("CARGO_PKG_VERSION"),
+            "checking": false,
+            "available": false,
+            "message": "Você está na versão mais recente."
+        })),
+        "open_release_page" => Ok(Value::Null),
+
+        other => anyhow::bail!("Comando desconhecido: {other}"),
+    }
+}

@@ -1,4 +1,3 @@
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { CollectorStatus } from "../types";
 
 interface Props {
@@ -22,14 +21,7 @@ export function Titlebar({ status, compact, onToggleSize, onHide, onOpenPalette 
 
   return (
     <div class="titlebar">
-      <div
-        class="titlebar-drag"
-        onMouseDown={(e) => {
-          if (e.button === 0) {
-            getCurrentWindow().startDragging().catch(() => {});
-          }
-        }}
-      >
+      <div class="titlebar-drag">
         <i class="mark" />
         <span>DBD TRACKER</span>
         <div class={dotClass} title={tip} />
@@ -46,7 +38,7 @@ export function Titlebar({ status, compact, onToggleSize, onHide, onOpenPalette 
         >
           {compact ? "□" : "▣"}
         </button>
-        <button class="icon-btn close" onClick={onHide} title="Ocultar na bandeja">
+        <button class="icon-btn close" onClick={onHide} title="Ocultar na bandeja (libera RAM)">
           ✕
         </button>
       </div>

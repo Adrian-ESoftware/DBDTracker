@@ -134,7 +134,7 @@ pub struct OverlaySettingsUpdate {
     pub wiki_language: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicSettings {
     pub overlay_corner: String,

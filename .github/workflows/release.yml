@@ -42,24 +42,21 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
             echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
-            echo "Release disparada diretamente pela tag: $TAG"
           else
-            VERSION=$(jq -r .version app/src-tauri/tauri.conf.json)
+            VERSION=$(grep -m1 '^version = ' app/Cargo.toml | cut -d'"' -f2)
             TAG="v$VERSION"
-            echo "Versão detectada no tauri.conf.json: $VERSION"
+            echo "Versão detectada no app/Cargo.toml: $VERSION"
 
             if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null 2>&1 && [ "${{ github.event.inputs.force_release }}" != "true" ]; then
               if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-                echo "Tag e release $TAG já existem. Nenhuma nova versão para publicar."
+                echo "Tag e release $TAG já existem."
                 echo "should_release=false" >> "$GITHUB_OUTPUT"
               else
-                echo "Tag $TAG existe, mas a release não. Reutilizando a tag para publicar a release."
                 echo "should_release=true" >> "$GITHUB_OUTPUT"
                 echo "version=$VERSION" >> "$GITHUB_OUTPUT"
                 echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
               fi
             else
-              echo "Nova versão detectada para publicação: $VERSION ($TAG)"
               echo "should_release=true" >> "$GITHUB_OUTPUT"
               echo "version=$VERSION" >> "$GITHUB_OUTPUT"
               echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
@@ -67,7 +64,7 @@ jobs:
           fi
 
   build-linux:
-    name: Build Linux (AppImage)
+    name: Build Linux (AppImage + tar.gz)
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
@@ -75,10 +72,21 @@ jobs:
       - name: Checkout do repositório
         uses: actions/checkout@v4
 
-      - name: Instalar dependências de sistema Linux (Tauri v2)
+      - name: Instalar dependências de sistema Linux
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libxdo-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+
+      - name: Compilar Frontend
+        working-directory: app/frontend
+        run: npm ci && npm run build
 
       - name: Configurar Rust
         uses: dtolnay/rust-toolchain@stable
@@ -88,32 +96,45 @@ jobs:
         with:
           workspaces: app
 
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/frontend/package-lock.json
+      - name: Compilar binários release Linux
+        working-directory: app
+        run: cargo build --release -p dbd-native -p dbd-auth-helper
 
-      - name: Instalar dependências do Frontend
-        working-directory: app/frontend
-        run: npm ci
-
-      - name: Empacotar AppImage Linux (Tauri v2)
-        working-directory: app/src-tauri
-        env:
-          NO_STRIP: 'true'
-        run: ../frontend/node_modules/.bin/tauri build --bundles appimage
+      - name: Empacotar AppImage e tar.gz
+        run: |
+          VERSION="${{ needs.check-version.outputs.version }}"
+          mkdir -p dist-linux/AppDir/usr/bin
+          cp app/target/release/dbd-tracker dist-linux/AppDir/usr/bin/
+          cp app/target/release/dbd-ui dist-linux/AppDir/usr/bin/
+          cat > dist-linux/AppDir/dbd-tracker.desktop <<'EOF'
+          [Desktop Entry]
+          Name=DBD Tracker
+          Exec=dbd-tracker
+          Icon=dbd-tracker
+          Type=Application
+          Categories=Game;Utility;
+          EOF
+          cp app/crates/dbd-native/assets/icon.png dist-linux/AppDir/dbd-tracker.png
+          cat > dist-linux/AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/dbd-tracker" "$@"
+          EOF
+          chmod +x dist-linux/AppDir/AppRun
+          tar -czf "dist-linux/DBD-Tracker-${VERSION}-linux-x64.tar.gz" -C app/target/release dbd-tracker dbd-ui
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run dist-linux/AppDir "dist-linux/DBD-Tracker-${VERSION}-linux-x64.AppImage"
 
       - name: Upload de artefatos Linux
         uses: actions/upload-artifact@v4
         with:
           name: linux-binaries
-          path: app/target/release/bundle/appimage/*.AppImage
+          path: dist-linux/DBD-Tracker-*
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows (Instalador NSIS)
+    name: Build Windows (Portable + Setup NSIS)
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -121,6 +142,17 @@ jobs:
       - name: Checkout do repositório
         uses: actions/checkout@v4
 
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+
+      - name: Compilar Frontend
+        working-directory: app/frontend
+        run: npm ci && npm run build
+
       - name: Configurar Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -129,26 +161,71 @@ jobs:
         with:
           workspaces: app
 
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/frontend/package-lock.json
+      - name: Compilar binários release Windows
+        working-directory: app
+        run: cargo build --release -p dbd-native -p dbd-auth-helper
 
-      - name: Instalar dependências do Frontend
-        working-directory: app/frontend
-        run: npm ci
+      - name: Empacotar Portable (.zip) e Setup NSIS (.exe)
+        shell: pwsh
+        run: |
+          $v = "${{ needs.check-version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
 
-      - name: Empacotar executável Windows (NSIS)
-        working-directory: app/src-tauri
-        run: ..\frontend\node_modules\.bin\tauri build --bundles nsis
+          # 1. Portable ZIP
+          Compress-Archive -Path app/target/release/dbd-tracker.exe, app/target/release/dbd-ui.exe -DestinationPath "dist-win/DBD-Tracker-$v-windows-x64-portable.zip"
+
+          # 2. Instalador NSIS Setup (.exe)
+          $nsi = @"
+          !include "MUI2.nsh"
+          Name "DBD Tracker $v"
+          OutFile "dist-win\DBD-Tracker-$v-windows-x64-setup.exe"
+          InstallDir "`$LOCALAPPDATA\DBD Tracker"
+          RequestExecutionLevel user
+          !define MUI_ICON "app\crates\dbd-native\assets\icon.ico"
+          !define MUI_UNICON "app\crates\dbd-native\assets\icon.ico"
+          !insertmacro MUI_PAGE_WELCOME
+          !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_INSTFILES
+          !define MUI_FINISHPAGE_RUN "`$INSTDIR\dbd-tracker.exe"
+          !insertmacro MUI_PAGE_FINISH
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "PortugueseBR"
+
+          Section "Instalar"
+            SetOutPath "`$INSTDIR"
+            File "app\target\release\dbd-tracker.exe"
+            File "app\target\release\dbd-ui.exe"
+            File "app\crates\dbd-native\assets\icon.ico"
+            WriteUninstaller "`$INSTDIR\Uninstall.exe"
+            CreateDirectory "`$SMPROGRAMS\DBD Tracker"
+            CreateShortcut "`$SMPROGRAMS\DBD Tracker\DBD Tracker.lnk" "`$INSTDIR\dbd-tracker.exe" "" "`$INSTDIR\icon.ico"
+            CreateShortcut "`$SMPROGRAMS\DBD Tracker\Desinstalar DBD Tracker.lnk" "`$INSTDIR\Uninstall.exe"
+            CreateShortcut "`$DESKTOP\DBD Tracker.lnk" "`$INSTDIR\dbd-tracker.exe" "" "`$INSTDIR\icon.ico"
+          SectionEnd
+
+          Section "Uninstall"
+            Delete "`$DESKTOP\DBD Tracker.lnk"
+            Delete "`$SMPROGRAMS\DBD Tracker\DBD Tracker.lnk"
+            Delete "`$SMPROGRAMS\DBD Tracker\Desinstalar DBD Tracker.lnk"
+            RMDir "`$SMPROGRAMS\DBD Tracker"
+            Delete "`$INSTDIR\dbd-tracker.exe"
+            Delete "`$INSTDIR\dbd-ui.exe"
+            Delete "`$INSTDIR\icon.ico"
+            Delete "`$INSTDIR\Uninstall.exe"
+            RMDir "`$INSTDIR"
+          SectionEnd
+          "@
+          Set-Content -Path "installer.nsi" -Value $nsi -Encoding UTF8
+          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
 
       - name: Upload de artefatos Windows
         uses: actions/upload-artifact@v4
         with:
           name: windows-binaries
-          path: app/target/release/bundle/nsis/*.exe
+          path: |
+            dist-win/*.zip
+            dist-win/*.exe
           if-no-files-found: error
 
   publish-release:
@@ -178,7 +255,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git fetch --tags origin
           if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "A tag $TAG já existe no remoto. Ela será reutilizada."
+            echo "A tag $TAG já existe no remoto."
           else
             git tag -a "$TAG" -m "Release $TAG"
             git push origin "$TAG"
@@ -189,7 +266,7 @@ jobs:
         with:
           tag_name: ${{ needs.check-version.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
-          name: DBD Tracker Overlay ${{ needs.check-version.outputs.tag_name }}
+          name: DBD Tracker ${{ needs.check-version.outputs.tag_name }}
           draft: false
           prerelease: false
           generate_release_notes: true

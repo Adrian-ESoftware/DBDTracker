@@ -11,38 +11,16 @@ on:
       - master
 
 jobs:
-  test-frontend:
-    name: Build & Typecheck Frontend (Preact + Vite)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/frontend/package-lock.json
-
-      - name: Install dependencies
-        working-directory: app/frontend
-        run: npm ci
-
-      - name: Build frontend
-        working-directory: app/frontend
-        run: npm run build
-
   test-rust:
-    name: Testes Workspace Rust (Tauri v2)
-    needs: test-frontend
+    name: Build Frontend + Testes Workspace Rust
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux Tauri dependencies
+      - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libxdo-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -51,7 +29,7 @@ jobs:
           cache: npm
           cache-dependency-path: app/frontend/package-lock.json
 
-      - name: Build frontend dist (required by tauri_build)
+      - name: Build frontend dist
         working-directory: app/frontend
         run: npm ci && npm run build
 
@@ -66,6 +44,10 @@ jobs:
       - name: Run cargo tests
         working-directory: app
         run: cargo test --workspace
+
+      - name: Check release build
+        working-directory: app
+        run: cargo check --release --workspace
 
   test-map-check:
     name: Testes map-check (Rust)

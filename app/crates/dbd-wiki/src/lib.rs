@@ -441,7 +441,9 @@ impl WikiCatalog {
             })
             .into_owned();
 
-        Ok((name_pt.trim().to_string(), restored_desc.trim().to_string()))
+        let polished_name = polish_dbd_pt_glossary(name_pt.trim());
+        let polished_desc = polish_dbd_pt_glossary(restored_desc.trim());
+        Ok((polished_name, polished_desc))
     }
 
     async fn translate_segment(&self, text: &str) -> anyhow::Result<String> {
@@ -492,27 +494,58 @@ impl WikiCatalog {
         let guard = self.data.read().await;
         let q = query.trim().to_ascii_lowercase();
         let mut results = Vec::new();
+        let mut seen_chars: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let is_power_entry = |entry: &Value| -> bool {
+            let role_k = entry
+                .get("role")
+                .and_then(|v| v.as_str())
+                .map(|r| r.eq_ignore_ascii_case("killer"))
+                .unwrap_or(false);
+            let type_p = entry
+                .get("item_type")
+                .or_else(|| entry.get("type"))
+                .and_then(|v| v.as_str())
+                .map(|t| t.eq_ignore_ascii_case("power"))
+                .unwrap_or(false);
+            role_k || type_p
+        };
 
         let buckets: &[(&str, &HashMap<String, Value>)] = match kind_filter {
             Some("perk") => &[("perk", &guard.perks)],
             Some("addon") => &[("addon", &guard.addons)],
             Some("item") => &[("item", &guard.items)],
+            Some("power") => &[("power", &guard.items)],
             Some("offering") => &[("offering", &guard.offerings)],
+            Some("character") => &[("character", &guard.characters)],
             _ => &[
                 ("perk", &guard.perks),
                 ("addon", &guard.addons),
                 ("item", &guard.items),
                 ("offering", &guard.offerings),
+                ("character", &guard.characters),
             ],
         };
 
         for (kind, map) in buckets {
             for (id, entry) in *map {
+                if *kind == "power" && !is_power_entry(entry) {
+                    continue;
+                }
+                if *kind == "item" && kind_filter == Some("item") && is_power_entry(entry) {
+                    continue;
+                }
                 let name = entry
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or(id)
                     .to_string();
+                if *kind == "character" {
+                    let dedup_key = name.trim().to_ascii_lowercase();
+                    if dedup_key.is_empty() || !seen_chars.insert(dedup_key) {
+                        continue;
+                    }
+                }
                 let role = entry
                     .get("role")
                     .and_then(|v| v.as_str())
@@ -526,6 +559,9 @@ impl WikiCatalog {
                     .get("owner")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                if owner.is_none() && *kind == "power" {
+                    owner = resolve_killer_by_power_id(id, &guard.characters);
+                }
                 if owner.is_none() && *kind == "addon" {
                     if let Some(parents) = entry.get("parents").and_then(|v| v.as_array()) {
                         for p in parents {
@@ -680,6 +716,43 @@ fn save_to_disk(path: &PathBuf, data: &WikiCatalogData) -> anyhow::Result<()> {
     fs::write(&tmp, serde_json::to_string(data)?)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn polish_dbd_pt_glossary(input: &str) -> String {
+    let mut s = input.to_string();
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("Verificação de Habilidade", "Teste de Perícia"),
+        ("verificação de habilidade", "Teste de Perícia"),
+        ("Verificações de Habilidade", "Testes de Perícia"),
+        ("verificações de habilidade", "Testes de Perícia"),
+        ("Teste de Habilidade", "Teste de Perícia"),
+        ("teste de habilidade", "Teste de Perícia"),
+        ("Estado Moribundo", "Estado Morrendo"),
+        ("estado moribundo", "Estado Morrendo"),
+        ("Estado de Morte", "Estado Morrendo"),
+        ("estado de morte", "Estado Morrendo"),
+        ("Ferimento Profundo", "Ferida Profunda"),
+        ("ferimento profundo", "Ferida Profunda"),
+        ("Gancho de Flagelo", "Gancho do Flagelo"),
+        ("Totem Hex", "Totem Enfeitiçado"),
+        ("Totem de Bênção", "Totem de Bênção"),
+        ("Raio de terror", "Raio de Terror"),
+        ("Sede de sangue", "Sede de Sangue"),
+        ("Marcas de arranhões", "Marcas de Arranhões"),
+        ("Poças de sangue", "Poças de Sangue"),
+        ("Portão de saída", "Portão de Saída"),
+        ("Portões de saída", "Portões de Saída"),
+        ("efeito de status", "Efeito de Status"),
+        ("Efeito de status", "Efeito de Status"),
+        ("complemento", "Add-on"),
+        ("Complemento", "Add-on"),
+    ];
+    for (from, to) in REPLACEMENTS {
+        if s.contains(from) {
+            s = s.replace(from, to);
+        }
+    }
+    s
 }
 
 #[cfg(test)]

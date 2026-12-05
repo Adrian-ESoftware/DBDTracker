@@ -5,7 +5,8 @@ members = [
   "crates/dbd-collector",
   "crates/dbd-community",
   "crates/dbd-wiki",
-  "src-tauri",
+  "crates/dbd-auth-helper",
+  "crates/dbd-native",
 ]
 
 [workspace.package]

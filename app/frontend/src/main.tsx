@@ -29,7 +29,10 @@ type TabId = "stats" | "analytics" | "trends" | "matches" | "wiki" | "settings";
 
 function App() {
   const [tab, setTab] = useState<TabId>("stats");
-  const [compact, setCompact] = useState(true);
+  const [compact, setCompact] = useState(() => {
+    const q = new URLSearchParams(window.location.search).get("compact");
+    return q === "1" || window.innerWidth <= 760;
+  });
   const [period, setPeriod] = useState<"all-time" | "30-days">("all-time");
   const [collector, setCollector] = useState<CollectorStatus>({
     message: "Iniciando...",
@@ -96,7 +99,6 @@ function App() {
     api.collectorStatus().then(setCollector).catch(() => {});
     api.communityStatus().then(setCommunity).catch(() => {});
     api.updaterStatus().then(setUpdater).catch(() => {});
-    api.getWikiCatalog(false).then(setWikiData).catch(() => {});
     refreshSummaryData();
 
     const unsubs: Array<() => void> = [];
@@ -118,40 +120,139 @@ function App() {
     };
     window.addEventListener("keydown", onKeyDown);
 
+    const onResize = () => {
+      setCompact(window.innerWidth <= 760);
+    };
+    window.addEventListener("resize", onResize);
+
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
       unsubs.forEach((u) => u());
     };
   }, []);
 
-  const tabs: Array<{ id: TabId; label: string }> = [
-    { id: "stats", label: "Status" },
-    { id: "analytics", label: "Análises" },
-    { id: "trends", label: "Destaques" },
-    { id: "matches", label: "Partidas" },
-    { id: "wiki", label: "Wiki" },
-    { id: "settings", label: "Config" },
+  useEffect(() => {
+    if (!wikiData && (tab === "wiki" || tab === "matches" || tab === "analytics" || wikiTarget)) {
+      api.getWikiCatalog(false).then(setWikiData).catch(() => {});
+    }
+  }, [tab, wikiTarget, wikiData]);
+
+  const tabs: Array<{ id: TabId; label: string; subtitle: string; icon: string }> = [
+    { id: "stats", label: "Resumo", subtitle: "Visão geral da conta, sessão 24h e evolução recente", icon: "◈" },
+    { id: "analytics", label: "Análises", subtitle: "Tendências temporais, distribuição de kills, builds e matchups", icon: "◫" },
+    { id: "trends", label: "Destaques", subtitle: "Rankings pessoais, dados da comunidade e Raio-X", icon: "★" },
+    { id: "matches", label: "Partidas", subtitle: "Histórico completo com busca instantânea, filtros e notas", icon: "☰" },
+    { id: "wiki", label: "Wiki", subtitle: "Enciclopédia de perks, addons, itens e personagens (PT-BR / EN)", icon: "▤" },
+    { id: "settings", label: "Ajustes", subtitle: "Conta BHVR, temas, nuvem da comunidade e manutenção", icon: "⚙" },
   ];
 
+  const activeTabMeta = tabs.find((t) => t.id === tab) ?? tabs[0];
+  const dotClass = collector.collecting
+    ? "status-dot collecting"
+    : collector.loggedIn
+      ? "status-dot online"
+      : "status-dot";
+
   return (
-    <div class="app">
-      <Titlebar
-        status={collector}
-        compact={compact}
-        onToggleSize={async () => setCompact(await api.toggleSize())}
-        onHide={() => api.hideOverlay()}
-        onOpenPalette={() => setPaletteOpen(true)}
-      />
-
-      <div class="tabs">
-        {tabs.map((t) => (
-          <div key={t.id} class={`tab${tab === t.id ? " active" : ""}`} onClick={() => setTab(t.id)}>
-            {t.label}
+    <div class={`app${compact ? " app-compact" : " app-wide"}`}>
+      {compact ? (
+        <>
+          <Titlebar
+            status={collector}
+            compact={compact}
+            onToggleSize={async () => setCompact(await api.toggleSize())}
+            onHide={() => api.hideOverlay()}
+            onOpenPalette={() => setPaletteOpen(true)}
+          />
+          <div class="tabs">
+            {tabs.map((t) => (
+              <div key={t.id} class={`tab${tab === t.id ? " active" : ""}`} onClick={() => setTab(t.id)}>
+                {t.label}
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
+        </>
+      ) : (
+        <aside class="sidebar">
+          <div class="sidebar-brand">
+            <i class="mark" />
+            <span class="sidebar-title">DBD TRACKER</span>
+            <div class={dotClass} title={collector.message} />
+          </div>
 
-      <div class="content">
+          <button class="sidebar-search" onClick={() => setPaletteOpen(true)} title="Busca rápida global (Ctrl+K)">
+            <span>Buscar...</span>
+            <span class="kbd">Ctrl+K</span>
+          </button>
+
+          <nav class="sidebar-nav">
+            {tabs.map((t) => (
+              <button
+                key={t.id}
+                class={`sidebar-item${tab === t.id ? " active" : ""}`}
+                onClick={() => setTab(t.id)}
+              >
+                <span class="sidebar-icon">{t.icon}</span>
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div class="sidebar-footer">
+            <div class="sidebar-account">
+              <div class="sidebar-account-row">
+                <div class={dotClass} />
+                <span class="sidebar-account-text" title={collector.message}>
+                  {collector.loggedIn
+                    ? collector.userEmail || "Sessão BHVR ativa"
+                    : "BHVR desconectado"}
+                </span>
+              </div>
+              <div class="sidebar-account-actions">
+                <button
+                  class="sidebar-mini-btn"
+                  onClick={() => (collector.loggedIn ? api.collectNow() : api.showLogin())}
+                >
+                  {collector.loggedIn ? "Atualizar" : "Login BHVR"}
+                </button>
+                <button
+                  class="sidebar-mini-btn"
+                  onClick={async () => setCompact(await api.toggleSize())}
+                  title="Alternar modo compacto"
+                >
+                  Compacto
+                </button>
+                <button
+                  class="sidebar-mini-btn danger"
+                  onClick={() => api.hideOverlay()}
+                  title="Ocultar na bandeja (libera RAM)"
+                >
+                  Bandeja
+                </button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      <main class="main-shell">
+        {!compact && (
+          <header class="page-header">
+            <div>
+              <h1 class="page-title">{activeTabMeta.label}</h1>
+              <p class="page-subtitle">{activeTabMeta.subtitle}</p>
+            </div>
+            <div class="page-header-meta">
+              <span class="status-pill" title={collector.message}>
+                <i class={dotClass} />
+                {collector.message}
+              </span>
+            </div>
+          </header>
+        )}
+
+        <div class="content">
         {tab === "stats" && (
           <StatusPage
             overview={overview}
@@ -217,7 +318,8 @@ function App() {
             onThemeChange={applyTheme}
           />
         )}
-      </div>
+        </div>
+      </main>
 
       <WikiModal
         target={wikiTarget}

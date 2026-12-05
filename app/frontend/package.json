@@ -9,12 +9,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.2.0",
     "preact": "^10.25.4"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.9.3",
-    "@tauri-apps/cli": "^2.13.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.5"
   }

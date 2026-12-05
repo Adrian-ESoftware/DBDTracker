@@ -165,12 +165,7 @@ pub fn upsert_match_fts_tx(tx: &Transaction<'_>, match_id: &str) -> anyhow::Resu
 
 pub fn build_fts_query(raw: &str) -> Option<String> {
     let terms: Vec<String> = raw
-        .split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                .collect::<String>()
-        })
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| format!("\"{}\"*", w.replace('"', "")))
         .collect();

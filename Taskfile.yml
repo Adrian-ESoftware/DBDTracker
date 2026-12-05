@@ -13,23 +13,18 @@ tasks:
       - npm install
 
   dev:
-    desc: 'Compila o frontend e inicia o DBD Tracker em Rust (Tauri v2)'
+    desc: 'Compila o frontend e inicia o DBD Tracker (Daemon + WebView sob demanda)'
     cmds:
       - npm --prefix app/frontend run build
-      - cargo run --manifest-path app/Cargo.toml -p dbd-tracker-tauri
+      - cargo build --manifest-path app/Cargo.toml -p dbd-auth-helper
+      - cargo run --manifest-path app/Cargo.toml -p dbd-native
 
   build:
-    desc: 'Compila o frontend e o binário release em Rust'
+    desc: 'Compila o frontend e os binários release (dbd-tracker + dbd-ui)'
     cmds:
       - npm --prefix app/frontend install
       - npm --prefix app/frontend run build
-      - cargo build --manifest-path app/Cargo.toml --release -p dbd-tracker-tauri
-
-  build:appimage:
-    desc: 'Gera o pacote AppImage para Linux'
-    dir: app/src-tauri
-    cmds:
-      - NO_STRIP=true ../frontend/node_modules/.bin/tauri build --bundles appimage
+      - cargo build --manifest-path app/Cargo.toml --release -p dbd-native -p dbd-auth-helper
 
   build:map-check:
     desc: 'Compila o binário otimizado do map-check (Rust)'
@@ -40,21 +35,21 @@ tasks:
   test:
     desc: 'Executa todos os testes do projeto (Rust workspace + frontend + map-check)'
     cmds:
-      - task: test:rust
       - task: test:frontend
+      - task: test:rust
       - task: test:map-check
-
-  test:rust:
-    desc: 'Executa os testes unitários do workspace Rust (app/)'
-    dir: app
-    cmds:
-      - cargo test --workspace
 
   test:frontend:
     desc: 'Executa typecheck e build do frontend'
     dir: app/frontend
     cmds:
       - npm run build
+
+  test:rust:
+    desc: 'Executa os testes unitários do workspace Rust (app/)'
+    dir: app
+    cmds:
+      - cargo test --workspace
 
   test:map-check:
     desc: 'Executa os testes unitários do map-check'
