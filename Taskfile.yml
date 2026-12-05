@@ -1,8 +1,5 @@
 version: '3'
 
-vars:
-  LOCAL_LIB: '{{.ROOT_DIR}}/desktop/.lib'
-
 tasks:
   default:
     desc: 'Exibe a lista de tarefas disponíveis'
@@ -10,65 +7,54 @@ tasks:
       - task --list
 
   install:
-    desc: 'Instala as dependências do desktop'
-    dir: desktop
+    desc: 'Instala as dependências do frontend'
+    dir: app/frontend
     cmds:
-      - LD_LIBRARY_PATH="{{.LOCAL_LIB}}:$LD_LIBRARY_PATH" npm install
+      - npm install
+
+  dev:
+    desc: 'Compila o frontend e inicia o DBD Tracker em Rust (Tauri v2)'
+    cmds:
+      - npm --prefix app/frontend run build
+      - cargo run --manifest-path app/Cargo.toml -p dbd-tracker-tauri
+
+  build:
+    desc: 'Compila o frontend e o binário release em Rust'
+    cmds:
+      - npm --prefix app/frontend install
+      - npm --prefix app/frontend run build
+      - cargo build --manifest-path app/Cargo.toml --release -p dbd-tracker-tauri
+
+  build:appimage:
+    desc: 'Gera o pacote AppImage para Linux'
+    dir: app/src-tauri
+    cmds:
+      - NO_STRIP=true ../frontend/node_modules/.bin/tauri build --bundles appimage
 
   build:map-check:
     desc: 'Compila o binário otimizado do map-check (Rust)'
     dir: map-check
-    sources:
-      - 'src/**/*.rs'
-      - 'Cargo.toml'
-      - 'build.rs'
-    generates:
-      - 'target/electron/map-check'
-      - 'target/electron/map-check.exe'
     cmds:
       - cargo build --profile electron
 
-  build:linux:
-    desc: 'Gera o binário único AppImage para Linux (com map-check embutido)'
-    deps:
-      - build:map-check
-    dir: desktop
-    cmds:
-      - LD_LIBRARY_PATH="{{.LOCAL_LIB}}:$LD_LIBRARY_PATH" npm run dist:linux
-
-  build:windows:
-    desc: 'Gera o executável portátil único .exe para Windows (com map-check embutido)'
-    deps:
-      - build:map-check
-    dir: desktop
-    cmds:
-      - LD_LIBRARY_PATH="{{.LOCAL_LIB}}:$LD_LIBRARY_PATH" npm run dist:win
-
-  build:
-    desc: 'Compila o map-check e gera o executável único para o sistema operacional atual'
-    cmds:
-      - cmd: task build:linux
-        platforms: [linux]
-      - cmd: task build:windows
-        platforms: [windows]
-
-  dev:
-    desc: 'Inicia o aplicativo Electron em modo de desenvolvimento'
-    dir: desktop
-    cmds:
-      - LD_LIBRARY_PATH="{{.LOCAL_LIB}}:$LD_LIBRARY_PATH" npm start
-
   test:
-    desc: 'Executa todos os testes do projeto (Node.js e Rust)'
+    desc: 'Executa todos os testes do projeto (Rust workspace + frontend + map-check)'
     cmds:
-      - task: test:desktop
+      - task: test:rust
+      - task: test:frontend
       - task: test:map-check
 
-  test:desktop:
-    desc: 'Executa os testes unitários do desktop'
-    dir: desktop
+  test:rust:
+    desc: 'Executa os testes unitários do workspace Rust (app/)'
+    dir: app
     cmds:
-      - LD_LIBRARY_PATH="{{.LOCAL_LIB}}:$LD_LIBRARY_PATH" npm test
+      - cargo test --workspace
+
+  test:frontend:
+    desc: 'Executa typecheck e build do frontend'
+    dir: app/frontend
+    cmds:
+      - npm run build
 
   test:map-check:
     desc: 'Executa os testes unitários do map-check'
@@ -77,7 +63,6 @@ tasks:
       - cargo test
 
   clean:
-    desc: 'Limpa artefatos de build (desktop/dist e map-check/target)'
+    desc: 'Limpa artefatos de build'
     cmds:
-      - rm -rf desktop/dist
-      - rm -rf map-check/target
+      - rm -rf app/target app/frontend/dist map-check/target

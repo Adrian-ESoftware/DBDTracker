@@ -44,9 +44,9 @@ jobs:
             echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
             echo "Release disparada diretamente pela tag: $TAG"
           else
-            VERSION=$(jq -r .version desktop/package.json)
+            VERSION=$(jq -r .version app/src-tauri/tauri.conf.json)
             TAG="v$VERSION"
-            echo "Versão detectada no package.json: $VERSION"
+            echo "Versão detectada no tauri.conf.json: $VERSION"
 
             if git ls-remote --exit-code --refs origin "refs/tags/$TAG" >/dev/null 2>&1 && [ "${{ github.event.inputs.force_release }}" != "true" ]; then
               if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -67,7 +67,7 @@ jobs:
           fi
 
   build-linux:
-    name: Build Linux (AppImage & tar.gz)
+    name: Build Linux (AppImage)
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
@@ -75,10 +75,10 @@ jobs:
       - name: Checkout do repositório
         uses: actions/checkout@v4
 
-      - name: Instalar dependências de sistema Linux
+      - name: Instalar dependências de sistema Linux (Tauri v2)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev libx11-dev libxi-dev libxtst-dev libxrandr-dev libxcursor-dev libxinerama-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libxdo-dev
 
       - name: Configurar Rust
         uses: dtolnay/rust-toolchain@stable
@@ -86,42 +86,34 @@ jobs:
       - name: Cache do Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: map-check
-
-      - name: Compilar map-check em Rust (Linux)
-        working-directory: map-check
-        run: cargo build --profile electron
+          workspaces: app
 
       - name: Configurar Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: desktop/package-lock.json
+          cache-dependency-path: app/frontend/package-lock.json
 
-      - name: Instalar dependências do Desktop
-        working-directory: desktop
+      - name: Instalar dependências do Frontend
+        working-directory: app/frontend
         run: npm ci
 
-      - name: Empacotar binário único Linux
-        working-directory: desktop
-        run: npm run dist:linux
+      - name: Empacotar AppImage Linux (Tauri v2)
+        working-directory: app/src-tauri
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: 'true'
+        run: ../frontend/node_modules/.bin/tauri build --bundles appimage
 
       - name: Upload de artefatos Linux
         uses: actions/upload-artifact@v4
         with:
           name: linux-binaries
-          path: |
-            desktop/dist/*.AppImage
-            desktop/dist/*.tar.gz
-            desktop/dist/*.zsync
-            desktop/dist/latest-linux.yml
-          if-no-files-found: warn
+          path: app/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
 
   build-windows:
-    name: Build Windows (Instalador NSIS e Portable)
+    name: Build Windows (Instalador NSIS)
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -135,34 +127,28 @@ jobs:
       - name: Cache do Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: map-check
-
-      - name: Compilar map-check em Rust (Windows)
-        working-directory: map-check
-        run: cargo build --profile electron
+          workspaces: app
 
       - name: Configurar Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: desktop/package-lock.json
+          cache-dependency-path: app/frontend/package-lock.json
 
-      - name: Instalar dependências do Desktop
-        working-directory: desktop
+      - name: Instalar dependências do Frontend
+        working-directory: app/frontend
         run: npm ci
 
-      - name: Empacotar executáveis Windows (Instalador NSIS e Portátil)
-        working-directory: desktop
-        run: npm run dist:win
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Empacotar executável Windows (NSIS)
+        working-directory: app/src-tauri
+        run: ..\frontend\node_modules\.bin\tauri build --bundles nsis
 
       - name: Upload de artefatos Windows
         uses: actions/upload-artifact@v4
         with:
           name: windows-binaries
-          path: desktop/dist/*.exe
+          path: app/target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
   publish-release:
