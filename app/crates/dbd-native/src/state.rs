@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,7 @@ pub struct AppState {
     pub ui_action_tx: mpsc::UnboundedSender<UiAction>,
     pub events_tx: broadcast::Sender<(String, Value)>,
     pub auth_busy: AtomicBool,
+    pub last_silent_auth_at: Mutex<Option<Instant>>,
     pub compact: AtomicBool,
     pub token: String,
 }

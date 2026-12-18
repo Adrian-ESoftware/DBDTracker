@@ -284,6 +284,7 @@ fn main() -> anyhow::Result<()> {
         ui_action_tx: ui_action_tx.clone(),
         events_tx,
         auth_busy: AtomicBool::new(false),
+        last_silent_auth_at: Mutex::new(None),
         compact: AtomicBool::new(false),
         token: token.clone(),
     });
@@ -319,7 +320,7 @@ fn main() -> anyhow::Result<()> {
     rt.spawn(async move {
         let has_auth = bg_state.config.lock().await.auth_store.is_some();
         if has_auth {
-            run_collect_cycle(&bg_state, false).await;
+            run_collect_cycle(&bg_state, true).await;
         }
         loop {
             let interval_sec = bg_state.config.lock().await.collector_interval_sec.max(10);
@@ -327,7 +328,9 @@ fn main() -> anyhow::Result<()> {
                 _ = tokio::time::sleep(Duration::from_secs(interval_sec)) => {}
                 _ = bg_state.collect_notify.notified() => {}
             }
-            run_collect_cycle(&bg_state, false).await;
+            if bg_state.config.lock().await.auth_store.is_some() {
+                run_collect_cycle(&bg_state, true).await;
+            }
         }
     });
 

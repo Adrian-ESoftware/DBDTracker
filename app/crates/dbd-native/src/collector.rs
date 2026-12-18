@@ -6,6 +6,109 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SILENT_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
+
+async fn can_attempt_silent_auth(state: &Arc<AppState>) -> bool {
+    let guard = state.last_silent_auth_at.lock().await;
+    match *guard {
+        Some(prev) => prev.elapsed() >= SILENT_AUTH_COOLDOWN,
+        None => true,
+    }
+}
+
+pub async fn restore_and_update_community_status(
+    state: &Arc<AppState>,
+    email: Option<String>,
+    email_confirmed: bool,
+    official_email: Option<String>,
+    total_matches: usize,
+    should_restore: bool,
+    base_label: &str,
+) -> usize {
+    let mut restored_inserted = 0usize;
+    if should_restore && total_matches > 0 {
+        if let Ok((matches, _count, _tok)) = state.community.restore_user_matches().await {
+            restored_inserted = state
+                .db
+                .lock()
+                .unwrap()
+                .ingest_matches(&matches)
+                .map(|r| r.inserted)
+                .unwrap_or(0);
+            if restored_inserted > 0 {
+                state.emit("data-changed", json!({ "inserted": restored_inserted }));
+            }
+        }
+    }
+
+    let mut cs = state.community_status.write().await;
+    cs.email = email;
+    cs.email_confirmed = email_confirmed;
+    if official_email.is_some() {
+        cs.official_email = official_email;
+    }
+    cs.message = if restored_inserted > 0 {
+        format!("+{restored_inserted} partidas restauradas da nuvem!")
+    } else if total_matches > 0 {
+        format!("{base_label} ({total_matches} partidas na nuvem)")
+    } else {
+        format!("{base_label}.")
+    };
+    state.emit(
+        "community-status",
+        serde_json::to_value(&*cs).unwrap_or(Value::Null),
+    );
+    restored_inserted
+}
+
+pub async fn sync_cloud_account_and_restore(state: &Arc<AppState>, email: &str) {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let already_linked = state
+        .community
+        .get_session()
+        .and_then(|s| s.email)
+        .map(|e| e.eq_ignore_ascii_case(trimmed))
+        .unwrap_or(false);
+    if already_linked {
+        return;
+    }
+
+    if let Ok(res) = state.community.recover_account(trimmed).await {
+        restore_and_update_community_status(
+            state,
+            res.email,
+            res.email_confirmed,
+            Some(trimmed.to_string()),
+            res.total_matches,
+            true,
+            "Conta vinculada",
+        )
+        .await;
+        return;
+    }
+
+    let opt_in = state.config.lock().await.community_opt_in;
+    if opt_in {
+        if let Ok(res) = state.community.link_email(trimmed).await {
+            restore_and_update_community_status(
+                state,
+                res.email,
+                res.email_confirmed,
+                Some(trimmed.to_string()),
+                res.total_matches,
+                res.recovered,
+                "Conta da nuvem vinculada",
+            )
+            .await;
+        }
+    }
+}
 
 pub async fn run_auth_helper(silent: bool) -> anyhow::Result<Value> {
     let helper = AppState::find_ui_binary();
@@ -89,7 +192,7 @@ pub async fn sync_community_pending(state: &Arc<AppState>) -> anyhow::Result<(us
     Ok((uploaded, total_valid))
 }
 
-pub async fn run_collect_cycle(state: &Arc<AppState>, force_silent_refresh: bool) -> CollectorStatus {
+pub async fn run_collect_cycle(state: &Arc<AppState>, allow_silent_retry: bool) -> CollectorStatus {
     {
         let mut st = state.collector_status.write().await;
         st.collecting = true;
@@ -97,7 +200,7 @@ pub async fn run_collect_cycle(state: &Arc<AppState>, force_silent_refresh: bool
         state.emit("collector-status", serde_json::to_value(&*st).unwrap_or(Value::Null));
     }
 
-    let (mut auth_store, provider, known_email) = {
+    let (auth_store, provider, known_email) = {
         let cfg = state.config.lock().await;
         (
             cfg.auth_store.clone(),
@@ -105,19 +208,6 @@ pub async fn run_collect_cycle(state: &Arc<AppState>, force_silent_refresh: bool
             cfg.user_email.clone(),
         )
     };
-
-    if (auth_store.is_none() || force_silent_refresh)
-        && !state.auth_busy.swap(true, Ordering::AcqRel)
-    {
-        let res = run_auth_helper(true).await;
-        state.auth_busy.store(false, Ordering::Release);
-        if let Ok(captured) = res {
-            let mut cfg = state.config.lock().await;
-            cfg.auth_store = Some(captured.clone());
-            let _ = cfg.save(&state.paths.config_path());
-            auth_store = Some(captured);
-        }
-    }
 
     let Some(store_val) = auth_store else {
         let mut st = state.collector_status.write().await;
@@ -141,16 +231,21 @@ pub async fn run_collect_cycle(state: &Arc<AppState>, force_silent_refresh: bool
         .await;
 
     if outcome.unauthorized {
-        if !force_silent_refresh && !state.auth_busy.swap(true, Ordering::AcqRel) {
+        if allow_silent_retry
+            && can_attempt_silent_auth(state).await
+            && !state.auth_busy.swap(true, Ordering::AcqRel)
+        {
+            *state.last_silent_auth_at.lock().await = Some(Instant::now());
             let silent_res = run_auth_helper(true).await;
             state.auth_busy.store(false, Ordering::Release);
             if let Ok(captured) = silent_res {
+                *state.last_silent_auth_at.lock().await = None;
                 {
                     let mut cfg = state.config.lock().await;
                     cfg.auth_store = Some(captured);
                     let _ = cfg.save(&state.paths.config_path());
                 }
-                return Box::pin(run_collect_cycle(state, true)).await;
+                return Box::pin(run_collect_cycle(state, false)).await;
             }
         }
         let mut st = state.collector_status.write().await;
@@ -171,6 +266,7 @@ pub async fn run_collect_cycle(state: &Arc<AppState>, force_silent_refresh: bool
         return snap;
     }
 
+    let active_email = outcome.user_email.clone().or_else(|| known_email.clone());
     if let Some(ref em) = outcome.user_email {
         state.db.lock().unwrap().set_user_email(Some(em.clone()));
         let mut cfg = state.config.lock().await;
@@ -178,6 +274,9 @@ pub async fn run_collect_cycle(state: &Arc<AppState>, force_silent_refresh: bool
             cfg.user_email = Some(em.clone());
             let _ = cfg.save(&state.paths.config_path());
         }
+    }
+    if let Some(ref em) = active_email {
+        sync_cloud_account_and_restore(state, em).await;
     }
 
     let (inserted, total) = {

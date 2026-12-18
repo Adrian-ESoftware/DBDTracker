@@ -1,4 +1,7 @@
-use crate::collector::{run_auth_helper, run_collect_cycle, sync_community_pending};
+use crate::collector::{
+    restore_and_update_community_status, run_auth_helper, run_collect_cycle,
+    sync_community_pending,
+};
 use crate::state::{AppState, UiAction};
 use dbd_community::cleanup_legacy_session_file;
 use dbd_core::models::MatchQuery;
@@ -77,6 +80,7 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
                     st.auth_busy.store(false, Ordering::Release);
                     match res {
                         Ok(val) => {
+                            *st.last_silent_auth_at.lock().await = None;
                             {
                                 let mut cfg = st.config.lock().await;
                                 cfg.auth_store = Some(val);
@@ -91,14 +95,19 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
                         }
                     }
                 });
+            } else {
+                let mut cs = state.collector_status.write().await;
+                cs.message = "Login BHVR já está em andamento...".to_string();
+                state.emit("collector-status", serde_json::to_value(&*cs).unwrap_or(Value::Null));
             }
             Ok(Value::Null)
         }
         "finish_login" | "collect_now" => {
-            let snap = run_collect_cycle(&state, false).await;
+            let snap = run_collect_cycle(&state, true).await;
             Ok(serde_json::to_value(snap)?)
         }
         "clear_login" => {
+            *state.last_silent_auth_at.lock().await = None;
             {
                 let mut cfg = state.config.lock().await;
                 cfg.auth_store = None;
@@ -285,11 +294,31 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
         "link_community_email" => {
             let email = arg_str(args, "email").unwrap_or("");
             let res = state.community.link_email(email).await?;
+            restore_and_update_community_status(
+                &state,
+                res.email.clone(),
+                res.email_confirmed,
+                None,
+                res.total_matches,
+                res.recovered,
+                "E-mail vinculado",
+            )
+            .await;
             Ok(serde_json::to_value(res)?)
         }
         "recover_community_account" => {
             let email = arg_str(args, "email").unwrap_or("");
             let res = state.community.recover_account(email).await?;
+            restore_and_update_community_status(
+                &state,
+                res.email.clone(),
+                res.email_confirmed,
+                None,
+                res.total_matches,
+                true,
+                "Conta recuperada",
+            )
+            .await;
             Ok(serde_json::to_value(res)?)
         }
         "restore_community_matches" => {
@@ -305,7 +334,10 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
             Ok(json!({ "restored": count, "inserted": inserted, "message": msg }))
         }
         "get_cloud_backup_summary" => {
-            let sum = state.community.get_backup_summary(true).await;
+            let mut sum = state.community.get_backup_summary(true).await;
+            if let Some(ref mut s) = sum {
+                s.local_matches = Some(state.db.lock().unwrap().count_matches().unwrap_or(0));
+            }
             Ok(serde_json::to_value(sum)?)
         }
 

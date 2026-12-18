@@ -3,13 +3,12 @@
 use dbd_collector::extract_auth_token;
 use dbd_core::AppPaths;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use uuid::Uuid;
 use wry::{WebContext, WebViewBuilder};
 #[cfg(target_os = "linux")]
 use tao::platform::unix::WindowExtUnix;
@@ -27,46 +26,6 @@ enum UserEvent {
     Captured(Value),
     FinishExit(i32),
     Timeout,
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(input.len());
-    let raw = input.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            let hex_str = std::str::from_utf8(&raw[i + 1..i + 3]).ok()?;
-            let b = u8::from_str_radix(hex_str, 16).ok()?;
-            bytes.push(b);
-            i += 3;
-        } else if raw[i] == b'+' {
-            bytes.push(b' ');
-            i += 1;
-        } else {
-            bytes.push(raw[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn extract_raw_from_http_request(req: &str) -> Option<String> {
-    let first_line = req.lines().next()?;
-    if first_line.starts_with("GET ") {
-        let path_part = first_line.split_whitespace().nth(1)?;
-        let query = path_part.split('?').nth(1)?;
-        for pair in query.split('&') {
-            if let Some(val) = pair.strip_prefix("raw=") {
-                return percent_decode(val);
-            }
-        }
-    }
-    let body = req.split("\r\n\r\n").nth(1)?.trim();
-    if body.is_empty() {
-        None
-    } else {
-        Some(body.to_string())
-    }
 }
 
 fn load_window_icon() -> Option<tao::window::Icon> {
@@ -128,65 +87,19 @@ fn run_ui_window(url: &str, compact: bool, always_on_top: bool) -> anyhow::Resul
 }
 
 fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
-    let timeout_secs: u64 = if silent { 25 } else { 300 };
+    let timeout_secs: u64 = if silent { 35 } else { 300 };
 
     let paths = AppPaths::resolve()?;
     let webview_dir = paths.data_dir.join("auth-webview");
     std::fs::create_dir_all(&webview_dir)?;
 
-    let nonce = Uuid::new_v4().to_string();
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    std_listener.set_nonblocking(true)?;
-    let port = std_listener.local_addr()?.port();
-
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let expected_nonce = nonce.clone();
+    let timeout_proxy = proxy.clone();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio rt");
-        rt.block_on(async move {
-            let Ok(listener) = TcpListener::from_std(std_listener) else {
-                let _ = proxy.send_event(UserEvent::Timeout);
-                return;
-            };
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-            loop {
-                let accept_res = tokio::time::timeout_at(deadline, listener.accept()).await;
-                let Ok(Ok((mut socket, _))) = accept_res else {
-                    let _ = proxy.send_event(UserEvent::Timeout);
-                    break;
-                };
-                let mut buf = vec![0u8; 65536];
-                let Ok(n) = socket.read(&mut buf).await else {
-                    continue;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                if !first_line.contains(&expected_nonce) {
-                    let _ = socket
-                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                        .await;
-                    continue;
-                }
-
-                let raw_body = extract_raw_from_http_request(&req);
-                let response = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 42\r\n\r\n<html><body>Login concluido!</body></html>";
-                let _ = socket.write_all(response.as_bytes()).await;
-
-                if let Some(raw) = raw_body {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                        if extract_auth_token(&parsed).is_some() {
-                            let _ = proxy.send_event(UserEvent::Captured(parsed));
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        std::thread::sleep(std::time::Duration::from_secs(timeout_secs));
+        let _ = timeout_proxy.send_event(UserEvent::Timeout);
     });
 
     let window = WindowBuilder::new()
@@ -199,8 +112,13 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
     let auto_sso_js = if silent {
         r#"
           var ssoClicked = false;
-          setTimeout(function() {
-            if (sent || ssoClicked) return;
+          var ssoAttempts = 0;
+          var ssoTimer = setInterval(function() {
+            if (sent || ssoClicked || ssoAttempts >= 15) {
+              clearInterval(ssoTimer);
+              return;
+            }
+            ssoAttempts++;
             try {
               if (!location.hostname.includes('deadbydaylight.com')) return;
               var btns = Array.from(document.querySelectorAll('button, a'));
@@ -210,10 +128,11 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
               });
               if (target) {
                 ssoClicked = true;
+                clearInterval(ssoTimer);
                 target.click();
               }
             } catch(e) {}
-          }, 2500);
+          }, 1500);
         "#
     } else {
         ""
@@ -232,15 +151,11 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
               var tok = st && st.authToken;
               if (!tok || !tok.token || tok.expired) return;
               if (tok.expirationDate && Date.now() >= (tok.expirationDate - 30000)) return;
-              sent = true;
-              clearInterval(timer);
-              fetch('http://127.0.0.1:{port}/callback?nonce={nonce}', {{
-                method: 'POST',
-                headers: {{ 'Content-Type': 'text/plain' }},
-                body: raw
-              }}).catch(function() {{
-                window.location.href = 'http://127.0.0.1:{port}/callback?nonce={nonce}&raw=' + encodeURIComponent(raw);
-              }});
+              if (window.ipc && typeof window.ipc.postMessage === 'function') {{
+                sent = true;
+                clearInterval(timer);
+                window.ipc.postMessage(raw);
+              }}
             }} catch(e) {{}}
           }}, 700);
           {auto_sso_js}
@@ -248,11 +163,26 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
     );
 
     let mut web_context = WebContext::new(Some(webview_dir));
+    let captured = Arc::new(AtomicBool::new(false));
+    let ipc_proxy = proxy.clone();
+    let ipc_captured = captured.clone();
 
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url("https://stats.deadbydaylight.com/")
         .with_user_agent(LOGIN_USER_AGENT)
         .with_initialization_script(&init_script)
+        .with_ipc_handler(move |req| {
+            if ipc_captured.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(req.body()) {
+                if extract_auth_token(&parsed).is_some()
+                    && !ipc_captured.swap(true, Ordering::AcqRel)
+                {
+                    let _ = ipc_proxy.send_event(UserEvent::Captured(parsed));
+                }
+            }
+        })
         .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Allow);
     #[cfg(target_os = "linux")]
     let _webview = builder.build_gtk(window.default_vbox().unwrap())?;
@@ -261,9 +191,11 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
 
     let main_window_id = window.id();
     let exit_proxy = event_loop.create_proxy();
+    let mut exit_code: i32 = 0;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let _ = &_webview;
 
         match event {
             Event::WindowEvent {
@@ -271,15 +203,15 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } if window_id == main_window_id => {
+                exit_code = 1;
                 *control_flow = ControlFlow::Exit;
-                std::process::exit(1);
             }
             Event::UserEvent(UserEvent::Captured(val)) => {
                 if let Ok(json_str) = serde_json::to_string(&val) {
                     println!("{json_str}");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
-                // Esconde a janela e dá tempo para o WebKit persistir cookies/localStorage no disco
+                // Esconde a janela e dá tempo para o WebView2/WebKit persistir cookies/localStorage no disco
                 window.set_visible(false);
                 let p = exit_proxy.clone();
                 std::thread::spawn(move || {
@@ -287,12 +219,18 @@ fn run_bhvr_auth(silent: bool) -> anyhow::Result<()> {
                     let _ = p.send_event(UserEvent::FinishExit(0));
                 });
             }
-            Event::UserEvent(UserEvent::FinishExit(_code)) => {
+            Event::UserEvent(UserEvent::FinishExit(code)) => {
+                exit_code = code;
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Timeout) => {
+                exit_code = 1;
                 *control_flow = ControlFlow::Exit;
-                std::process::exit(1);
+            }
+            Event::LoopDestroyed => {
+                if exit_code != 0 {
+                    std::process::exit(exit_code);
+                }
             }
             _ => {}
         }
