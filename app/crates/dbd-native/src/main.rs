@@ -66,11 +66,18 @@ fn try_wakeup_existing_daemon(paths: &AppPaths) -> bool {
     ) else {
         return false;
     };
-    use std::io::Write;
+    use std::io::{Read, Write};
     let req = format!(
         "POST /api/wakeup HTTP/1.1\r\nHost: 127.0.0.1\r\nX-DBD-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).is_ok()
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
 }
 
 fn content_type_for(path: &str) -> &'static str {
@@ -419,10 +426,14 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 UiAction::ShowUi => {
-                    if ui_child.is_none() {
-                        let compact = state.compact.load(Ordering::Acquire);
-                        ui_child = spawn_ui_process(port, &token, compact, false).ok();
+                    if let Some(mut ch) = ui_child.take() {
+                        if ch.try_wait().ok().flatten().is_none() {
+                            let _ = ch.kill();
+                            let _ = ch.wait();
+                        }
                     }
+                    let compact = state.compact.load(Ordering::Acquire);
+                    ui_child = spawn_ui_process(port, &token, compact, false).ok();
                 }
                 UiAction::HideUi => {
                     if let Some(mut ch) = ui_child.take() {

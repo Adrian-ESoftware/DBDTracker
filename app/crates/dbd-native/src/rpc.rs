@@ -386,14 +386,126 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
             Ok(json!(cleared))
         }
 
-        // Updater (lightweight stub reporting current version)
-        "updater_status" | "check_updates_cmd" => Ok(json!({
-            "currentVersion": env!("CARGO_PKG_VERSION"),
-            "checking": false,
-            "available": false,
-            "message": "Você está na versão mais recente."
-        })),
-        "open_release_page" => Ok(Value::Null),
+        // Updater (GitHub Releases)
+        "updater_status" | "check_updates_cmd" => {
+            let current = env!("CARGO_PKG_VERSION");
+            let release_url = "https://github.com/Adrian-ESoftware/DBDTracker/releases/latest";
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_default();
+
+            let checking = json!({
+                "status": "checking",
+                "currentVersion": current,
+                "latestVersion": Value::Null,
+                "releaseUrl": release_url,
+                "progress": 0,
+                "canAutoInstall": false,
+                "message": "Verificando atualizações...",
+                "error": Value::Null,
+            });
+            state.emit("updater-status", checking);
+
+            let res = client
+                .get("https://api.github.com/repos/Adrian-ESoftware/DBDTracker/releases/latest")
+                .header("User-Agent", "DBDTracker")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await;
+
+            let payload = match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let body: Value = resp.json().await.unwrap_or(Value::Null);
+                    let tag = body
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .trim_start_matches('v')
+                        .to_string();
+                    let html_url = body
+                        .get("html_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(release_url)
+                        .to_string();
+
+                    let parse_ver = |s: &str| -> (u64, u64, u64) {
+                        let mut parts = s.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+                        (
+                            parts.next().unwrap_or(0),
+                            parts.next().unwrap_or(0),
+                            parts.next().unwrap_or(0),
+                        )
+                    };
+
+                    if !tag.is_empty() && parse_ver(&tag) > parse_ver(current) {
+                        json!({
+                            "status": "available",
+                            "currentVersion": current,
+                            "latestVersion": tag,
+                            "releaseUrl": html_url,
+                            "progress": 0,
+                            "canAutoInstall": false,
+                            "message": format!("Nova versão disponível: v{tag} (atual: v{current})"),
+                            "error": Value::Null,
+                        })
+                    } else {
+                        json!({
+                            "status": "up-to-date",
+                            "currentVersion": current,
+                            "latestVersion": if tag.is_empty() { Value::Null } else { json!(tag) },
+                            "releaseUrl": html_url,
+                            "progress": 0,
+                            "canAutoInstall": false,
+                            "message": format!("Você está na versão mais recente (v{current})."),
+                            "error": Value::Null,
+                        })
+                    }
+                }
+                Ok(resp) => json!({
+                    "status": "error",
+                    "currentVersion": current,
+                    "latestVersion": Value::Null,
+                    "releaseUrl": release_url,
+                    "progress": 0,
+                    "canAutoInstall": false,
+                    "message": format!("Falha ao verificar atualizações (HTTP {}).", resp.status().as_u16()),
+                    "error": format!("HTTP {}", resp.status().as_u16()),
+                }),
+                Err(e) => json!({
+                    "status": "error",
+                    "currentVersion": current,
+                    "latestVersion": Value::Null,
+                    "releaseUrl": release_url,
+                    "progress": 0,
+                    "canAutoInstall": false,
+                    "message": "Erro de rede ao verificar atualizações.",
+                    "error": e.to_string(),
+                }),
+            };
+
+            state.emit("updater-status", payload.clone());
+            Ok(payload)
+        }
+        "open_release_page" => {
+            let url = "https://github.com/Adrian-ESoftware/DBDTracker/releases/latest";
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", url])
+                    .spawn();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").arg(url).spawn();
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+            }
+            Ok(Value::Null)
+        }
 
         other => anyhow::bail!("Comando desconhecido: {other}"),
     }
