@@ -183,6 +183,7 @@ export const api = {
 
   updaterStatus: () => rpc<UpdaterState>("updater_status"),
   checkForUpdates: () => rpc<UpdaterState>("check_updates_cmd"),
+  installUpdate: () => rpc<any>("install_update"),
   openReleasePage: () => rpc<void>("open_release_page"),
 
   onCollectorStatus: (cb: (s: CollectorStatus) => void): Promise<UnlistenFn> =>

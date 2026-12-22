@@ -290,11 +290,34 @@ export function SettingsPage({ collector, community, updater, onThemeChange }: P
         <div class="muted" style={{ fontSize: "11px", marginBottom: "6px" }}>
           {updater?.message || "Verificando..."}
         </div>
-        <div style={{ display: "flex", gap: "6px" }}>
-          <button onClick={() => api.checkForUpdates()}>Verificar Atualizações</button>
+        {(updater?.status === "downloading" || updater?.status === "installing") && (
+          <div style={{ marginBottom: "8px", background: "rgba(255,255,255,0.08)", borderRadius: "4px", overflow: "hidden", height: "6px" }}>
+            <div style={{ width: `${Math.min(100, Math.max(0, updater.progress || 0))}%`, height: "100%", background: "var(--accent, #e03e3e)", transition: "width 0.2s ease" }} />
+          </div>
+        )}
+        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+          <button
+            disabled={updater?.status === "checking" || updater?.status === "downloading" || updater?.status === "installing"}
+            onClick={() => api.checkForUpdates()}
+          >
+            Verificar Atualizações
+          </button>
+          {updater?.status === "available" && updater.canAutoInstall && (
+            <button
+              class="primary"
+              onClick={() => {
+                api.installUpdate().catch((e: any) => alert(`Erro ao atualizar: ${e}`));
+              }}
+            >
+              Atualizar e Reiniciar (v{updater.latestVersion})
+            </button>
+          )}
           {updater?.status === "available" && (
-            <button class="primary" onClick={() => api.openReleasePage()}>
-              Baixar v{updater.latestVersion}
+            <button
+              class={updater.canAutoInstall ? "" : "primary"}
+              onClick={() => api.openReleasePage()}
+            >
+              {updater.canAutoInstall ? "Ver no GitHub" : `Baixar v${updater.latestVersion}`}
             </button>
           )}
         </div>

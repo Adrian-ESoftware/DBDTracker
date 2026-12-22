@@ -6,6 +6,8 @@ use crate::state::{AppState, UiAction};
 use dbd_community::cleanup_legacy_session_file;
 use dbd_core::models::MatchQuery;
 use dbd_core::{OverlaySettingsUpdate, PublicSettings};
+#[cfg(target_os = "windows")]
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -439,6 +441,24 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
                         )
                     };
 
+                    let win_asset_url = body
+                        .get("assets")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find_map(|a| {
+                                let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                if name.ends_with("-windows-x64-setup.exe") {
+                                    a.get("browser_download_url")
+                                        .and_then(|u| u.as_str())
+                                        .map(|s| s.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+
+                    let can_auto_install = cfg!(target_os = "windows") && win_asset_url.is_some();
+
                     if !tag.is_empty() && parse_ver(&tag) > parse_ver(current) {
                         json!({
                             "status": "available",
@@ -446,7 +466,7 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
                             "latestVersion": tag,
                             "releaseUrl": html_url,
                             "progress": 0,
-                            "canAutoInstall": false,
+                            "canAutoInstall": can_auto_install,
                             "message": format!("Nova versão disponível: v{tag} (atual: v{current})"),
                             "error": Value::Null,
                         })
@@ -487,6 +507,164 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
 
             state.emit("updater-status", payload.clone());
             Ok(payload)
+        }
+        "install_update" => {
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = state.emit(
+                    "updater-status",
+                    json!({
+                        "status": "error",
+                        "currentVersion": env!("CARGO_PKG_VERSION"),
+                        "latestVersion": Value::Null,
+                        "releaseUrl": "https://github.com/Adrian-ESoftware/DBDTracker/releases/latest",
+                        "progress": 0,
+                        "canAutoInstall": false,
+                        "message": "Instalação automática disponível apenas no Windows.",
+                        "error": "unsupported_os",
+                    }),
+                );
+                return Ok(Value::Null);
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let current = env!("CARGO_PKG_VERSION");
+                let release_url = "https://github.com/Adrian-ESoftware/DBDTracker/releases/latest";
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(180))
+                    .build()
+                    .unwrap_or_default();
+
+                let rel_resp = client
+                    .get("https://api.github.com/repos/Adrian-ESoftware/DBDTracker/releases/latest")
+                    .header("User-Agent", "DBDTracker")
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await?;
+
+                if !rel_resp.status().is_success() {
+                    anyhow::bail!("Falha ao obter metadados da release (HTTP {})", rel_resp.status().as_u16());
+                }
+                let body: Value = rel_resp.json().await?;
+                let tag = body
+                    .get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("latest")
+                    .trim()
+                    .trim_start_matches('v')
+                    .to_string();
+                let html_url = body
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(release_url)
+                    .to_string();
+                let asset = body
+                    .get("assets")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|a| {
+                            let name = a.get("name").and_then(|n| n.as_str())?;
+                            let url = a.get("browser_download_url").and_then(|u| u.as_str())?;
+                            if name.ends_with("-windows-x64-setup.exe") {
+                                Some((name.to_string(), url.to_string()))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("Instalador Windows não encontrado na release v{tag}"))?;
+
+                let (asset_name, download_url) = asset;
+                state.emit(
+                    "updater-status",
+                    json!({
+                        "status": "downloading",
+                        "currentVersion": current,
+                        "latestVersion": tag,
+                        "releaseUrl": html_url,
+                        "progress": 0,
+                        "canAutoInstall": true,
+                        "message": format!("Baixando v{tag}... 0%"),
+                        "error": Value::Null,
+                    }),
+                );
+
+                let dl_resp = client
+                    .get(&download_url)
+                    .header("User-Agent", "DBDTracker")
+                    .send()
+                    .await?;
+                if !dl_resp.status().is_success() {
+                    anyhow::bail!("Falha ao baixar instalador (HTTP {})", dl_resp.status().as_u16());
+                }
+                let total_bytes = dl_resp.content_length().unwrap_or(0);
+                let installer_path = std::env::temp_dir().join(&asset_name);
+
+                let mut file = tokio::fs::File::create(&installer_path).await?;
+                let mut stream = dl_resp.bytes_stream();
+                let mut downloaded: u64 = 0;
+                let mut last_pct: u64 = 0;
+
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res?;
+                    tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await?;
+                    downloaded += chunk.len() as u64;
+                    if total_bytes > 0 {
+                        let pct = ((downloaded * 100) / total_bytes).min(100);
+                        if pct >= last_pct + 5 || pct == 100 {
+                            last_pct = pct;
+                            state.emit(
+                                "updater-status",
+                                json!({
+                                    "status": "downloading",
+                                    "currentVersion": current,
+                                    "latestVersion": tag,
+                                    "releaseUrl": html_url,
+                                    "progress": pct,
+                                    "canAutoInstall": true,
+                                    "message": format!("Baixando v{tag}... {pct}%"),
+                                    "error": Value::Null,
+                                }),
+                            );
+                        }
+                    }
+                }
+                tokio::io::AsyncWriteExt::flush(&mut file).await?;
+                drop(file);
+
+                state.emit(
+                    "updater-status",
+                    json!({
+                        "status": "installing",
+                        "currentVersion": current,
+                        "latestVersion": tag,
+                        "releaseUrl": html_url,
+                        "progress": 100,
+                        "canAutoInstall": true,
+                        "message": format!("Instalando v{tag} e reiniciando..."),
+                        "error": Value::Null,
+                    }),
+                );
+
+                let exe_path = std::env::current_exe().unwrap_or_else(|_| {
+                    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
+                        .join("DBD Tracker")
+                        .join("dbd-tracker.exe")
+                });
+                let installer_escaped = installer_path.display().to_string().replace('\'', "''");
+                let exe_escaped = exe_path.display().to_string().replace('\'', "''");
+                let ps_script = format!(
+                    "Start-Sleep -Seconds 1; Stop-Process -Name 'dbd-tracker','dbd-ui' -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; Start-Process -FilePath '{installer_escaped}' -ArgumentList '/S' -Wait; Remove-Item -Path '{installer_escaped}' -Force -ErrorAction SilentlyContinue; if (Test-Path '{exe_escaped}') {{ Start-Process -FilePath '{exe_escaped}' }}"
+                );
+
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                    .spawn()?;
+
+                let _ = state.ui_action_tx.send(UiAction::Quit);
+                Ok(json!({ "started": true, "version": tag }))
+            }
         }
         "open_release_page" => {
             let url = "https://github.com/Adrian-ESoftware/DBDTracker/releases/latest";
