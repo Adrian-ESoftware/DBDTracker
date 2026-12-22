@@ -267,9 +267,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    let start_hidden = args.iter().any(|a| a == "--hidden" || a == "--no-ui");
-
     let cfg = UserConfig::load(&paths.config_path());
+    let start_hidden =
+        args.iter().any(|a| a == "--hidden" || a == "--no-ui") || cfg.start_minimized;
     let mut db = Database::open(&paths.db_path(), cfg.user_email.clone())?;
     let _ = import_legacy_synced_keys_to_db(&paths.community_session_path(), &mut db);
 
@@ -405,6 +405,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut ui_child: Option<Child> = None;
+    let mut last_toggle_at: Option<std::time::Instant> = None;
     if !start_hidden {
         ui_child = spawn_ui_process(port, &token, false, false).ok();
     }
@@ -456,6 +457,12 @@ fn main() -> anyhow::Result<()> {
         while let Ok(action) = ui_action_rx.try_recv() {
             match action {
                 UiAction::ToggleUi => {
+                    if let Some(prev) = last_toggle_at {
+                        if prev.elapsed() < Duration::from_millis(400) {
+                            continue;
+                        }
+                    }
+                    last_toggle_at = Some(std::time::Instant::now());
                     if let Some(mut ch) = ui_child.take() {
                         let _ = ch.kill();
                         let _ = ch.wait();

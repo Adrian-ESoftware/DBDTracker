@@ -658,8 +658,11 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
                     "Start-Sleep -Seconds 1; Stop-Process -Name 'dbd-tracker','dbd-ui' -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; Start-Process -FilePath '{installer_escaped}' -ArgumentList '/S' -Wait; Remove-Item -Path '{installer_escaped}' -Force -ErrorAction SilentlyContinue; if (Test-Path '{exe_escaped}') {{ Start-Process -FilePath '{exe_escaped}' }}"
                 );
 
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()?;
 
                 let _ = state.ui_action_tx.send(UiAction::Quit);
@@ -670,8 +673,11 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
             let url = "https://github.com/Adrian-ESoftware/DBDTracker/releases/latest";
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", url])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
             #[cfg(target_os = "macos")]
