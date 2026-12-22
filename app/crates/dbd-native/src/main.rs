@@ -191,6 +191,43 @@ fn spawn_ui_process(port: u16, token: &str, compact: bool, aot: bool) -> anyhow:
     Ok(child)
 }
 
+#[cfg(target_os = "windows")]
+fn pump_windows_messages() {
+    #[repr(C)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct MSG {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: POINT,
+    }
+    const PM_REMOVE: u32 = 0x0001;
+    unsafe extern "system" {
+        fn PeekMessageW(
+            lp_msg: *mut MSG,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const MSG) -> i32;
+        fn DispatchMessageW(lp_msg: *const MSG) -> isize;
+    }
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 fn make_tray_icon() -> Icon {
     const TRAY_PNG: &[u8] = include_bytes!("../assets/tray.png");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(TRAY_PNG));
@@ -377,6 +414,8 @@ fn main() -> anyhow::Result<()> {
         while gtk::events_pending() {
             gtk::main_iteration_do(false);
         }
+        #[cfg(target_os = "windows")]
+        pump_windows_messages();
 
         if let Some(ref mut ch) = ui_child {
             if let Ok(Some(_)) = ch.try_wait() {
@@ -479,7 +518,7 @@ fn main() -> anyhow::Result<()> {
             break;
         }
 
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(16));
     }
 
     let _ = std::fs::remove_file(port_file(&paths));
