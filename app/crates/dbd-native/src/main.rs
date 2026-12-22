@@ -19,7 +19,7 @@ use dbd_core::{AppPaths, Database, ImageCache, UserConfig};
 use dbd_wiki::WikiCatalog;
 use futures_util::stream::Stream;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use include_dir::{include_dir, Dir};
 use rpc::RpcPayload;
 use serde::Deserialize;
@@ -447,7 +447,7 @@ fn main() -> anyhow::Result<()> {
         }
 
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.id == toggle_hk.id() {
+            if ev.id == toggle_hk.id() && ev.state == HotKeyState::Pressed {
                 let _ = ui_action_tx.send(UiAction::ToggleUi);
             }
         }
