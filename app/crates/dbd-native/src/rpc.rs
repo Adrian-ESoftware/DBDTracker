@@ -214,9 +214,42 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
             Ok(serde_json::to_value(db.get_filter_facets()?)?)
         }
         "global_search" => {
-            let query = arg_str(args, "query").unwrap_or("");
+            let query = arg_str(args, "query").unwrap_or("").trim();
+            let expanded = state.wiki.expand_search_terms(query).await;
             let db = state.db.lock().unwrap();
-            Ok(serde_json::to_value(db.global_search(query)?)?)
+            let mut res = db.global_search(query)?;
+            if !expanded.is_empty() {
+                for term in expanded.into_iter().take(6) {
+                    if let Ok(extra) = db.global_search(&term) {
+                        for v in extra.maps {
+                            if !res.maps.contains(&v) && res.maps.len() < 5 {
+                                res.maps.push(v);
+                            }
+                        }
+                        for v in extra.killers {
+                            if !res.killers.contains(&v) && res.killers.len() < 5 {
+                                res.killers.push(v);
+                            }
+                        }
+                        for v in extra.characters {
+                            if !res.characters.contains(&v) && res.characters.len() < 5 {
+                                res.characters.push(v);
+                            }
+                        }
+                        for v in extra.perks {
+                            if !res.perks.contains(&v) && res.perks.len() < 6 {
+                                res.perks.push(v);
+                            }
+                        }
+                        for m in extra.matches {
+                            if !res.matches.iter().any(|x| x.id == m.id) && res.matches.len() < 5 {
+                                res.matches.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::to_value(res)?)
         }
         "save_match_note" => {
             let match_id = arg_str(args, "matchId").unwrap_or("");
@@ -253,16 +286,37 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
             let id = arg_str(args, "id").unwrap_or("");
             let name = arg_str(args, "name").unwrap_or("");
             let desc = arg_str(args, "description").unwrap_or("");
-            if let Ok(Some((n, d))) = state.db.lock().unwrap().get_wiki_translation(kind, id, "pt-br") {
-                return Ok(json!({ "name": n, "description": d, "cached": true }));
+            let (official_name, official_desc) = state.wiki.official_pt_entry(kind, id, name);
+            if let (Some(n), Some(d)) = (&official_name, &official_desc) {
+                return Ok(json!({ "name": n, "description": d, "cached": true, "official": true }));
             }
-            let (n, d) = state.wiki.translate_to_pt(name, desc).await?;
+            if let Ok(Some((cached_n, cached_d))) = state.db.lock().unwrap().get_wiki_translation(kind, id, "pt-br") {
+                let final_n = official_name.clone().unwrap_or(cached_n);
+                let final_d = official_desc.clone().unwrap_or(cached_d);
+                if official_name.is_some() || official_desc.is_some() {
+                    let _ = state.db.lock().unwrap().save_wiki_translation(kind, id, "pt-br", &final_n, &final_d);
+                }
+                return Ok(json!({
+                    "name": final_n,
+                    "description": final_d,
+                    "cached": true,
+                    "official": official_name.is_some()
+                }));
+            }
+            let (auto_n, auto_d) = state.wiki.translate_to_pt(name, desc).await?;
+            let final_n = official_name.clone().unwrap_or(auto_n);
+            let final_d = official_desc.clone().unwrap_or(auto_d);
             let _ = state
                 .db
                 .lock()
                 .unwrap()
-                .save_wiki_translation(kind, id, "pt-br", &n, &d);
-            Ok(json!({ "name": n, "description": d, "cached": false }))
+                .save_wiki_translation(kind, id, "pt-br", &final_n, &final_d);
+            Ok(json!({
+                "name": final_n,
+                "description": final_d,
+                "cached": false,
+                "official": official_name.is_some()
+            }))
         }
 
         // Community D1

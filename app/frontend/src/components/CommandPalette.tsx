@@ -62,7 +62,7 @@ export function CommandPalette({ open, onClose, onSelectFilter, onInspectEntity,
 
         {!query.trim() && (
           <div class="muted" style={{ fontSize: "11.5px", padding: "8px 2px" }}>
-            Digite para buscar instantaneamente no FTS5 (tolerante a acentos). Pressione <b>Enter</b> para filtrar partidas.
+            Digite em português ou inglês (tolerante a acentos). Ex.: <i>duro na queda</i>, <i>cacadora</i>. Pressione <b>Enter</b> para filtrar partidas.
           </div>
         )}
 

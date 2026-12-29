@@ -11,6 +11,168 @@ use tokio::sync::RwLock;
 const TRICKY_BASE: &str = "https://dbd.tricky.lol/api";
 const BHVR_ASSET_BASE: &str = "https://assets.live.bhvraccount.com";
 const CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const EMBEDDED_PT_BR_JSON: &str = include_str!("../data/pt-br.json");
+
+#[derive(Debug, Clone, Default)]
+pub struct PtBrDictionary {
+    pub names: HashMap<String, String>,
+    pub descriptions: HashMap<String, String>,
+    pub by_kind_names: HashMap<String, HashMap<String, String>>,
+    pub by_kind_descs: HashMap<String, HashMap<String, String>>,
+}
+
+impl PtBrDictionary {
+    pub fn load(override_path: Option<&std::path::Path>) -> Self {
+        let mut dict = Self::default();
+        if let Ok(val) = serde_json::from_str::<Value>(EMBEDDED_PT_BR_JSON) {
+            dict.merge_value(&val);
+        }
+        if let Some(p) = override_path {
+            if let Ok(raw) = fs::read_to_string(p) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    dict.merge_value(&val);
+                }
+            }
+        }
+        dict
+    }
+
+    fn merge_value(&mut self, val: &Value) {
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        let categories = [
+            ("perks", "perk"),
+            ("addons", "addon"),
+            ("items", "item"),
+            ("offerings", "offering"),
+            ("characters", "character"),
+            ("powers", "power"),
+        ];
+        let mut matched_structured = false;
+        for (plural, singular) in categories {
+            if let Some(map_obj) = obj.get(plural).and_then(|v| v.as_object()) {
+                matched_structured = true;
+                for (k, v) in map_obj {
+                    let nk = normalize_search_text(k);
+                    if nk.is_empty() {
+                        continue;
+                    }
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            self.by_kind_names
+                                .entry(singular.to_string())
+                                .or_default()
+                                .insert(nk.clone(), clean.to_string());
+                            self.names.insert(nk, clean.to_string());
+                        }
+                    } else if let Some(entry_obj) = v.as_object() {
+                        if let Some(n) = entry_obj.get("name").and_then(|x| x.as_str()) {
+                            let clean = n.trim();
+                            if !clean.is_empty() {
+                                self.by_kind_names
+                                    .entry(singular.to_string())
+                                    .or_default()
+                                    .insert(nk.clone(), clean.to_string());
+                                self.names.insert(nk.clone(), clean.to_string());
+                            }
+                        }
+                        if let Some(d) = entry_obj.get("description").and_then(|x| x.as_str()) {
+                            let clean = d.trim();
+                            if !clean.is_empty() {
+                                self.by_kind_descs
+                                    .entry(singular.to_string())
+                                    .or_default()
+                                    .insert(nk.clone(), clean.to_string());
+                                self.descriptions.insert(nk, clean.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: flat key -> string JSON (e.g. raw exported Game.locres dictionary)
+        if !matched_structured {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    let nk = normalize_search_text(k);
+                    let clean = s.trim();
+                    if !nk.is_empty() && !clean.is_empty() {
+                        self.names.insert(nk, clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn lookup_name(&self, kind: &str, id: &str, name_en: &str) -> Option<String> {
+        let k_id = normalize_search_text(id);
+        let k_name = normalize_search_text(name_en);
+        if let Some(kind_map) = self.by_kind_names.get(kind) {
+            if let Some(v) = kind_map.get(&k_id).or_else(|| kind_map.get(&k_name)) {
+                return Some(v.clone());
+            }
+        }
+        self.names
+            .get(&k_id)
+            .or_else(|| self.names.get(&k_name))
+            .cloned()
+    }
+
+    pub fn lookup_description(&self, kind: &str, id: &str, name_en: &str) -> Option<String> {
+        let k_id = normalize_search_text(id);
+        let k_name = normalize_search_text(name_en);
+        if let Some(kind_map) = self.by_kind_descs.get(kind) {
+            if let Some(v) = kind_map.get(&k_id).or_else(|| kind_map.get(&k_name)) {
+                return Some(v.clone());
+            }
+        }
+        self.descriptions
+            .get(&k_id)
+            .or_else(|| self.descriptions.get(&k_name))
+            .cloned()
+    }
+}
+
+pub fn normalize_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let c = match ch {
+            '\u{00a0}' | '\t' | '\n' | '\r' => ' ',
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'É' | 'È' | 'Ê' | 'Ë' | 'é' | 'è' | 'ê' | 'ë' => 'e',
+            'Í' | 'Ì' | 'Î' | 'Ï' | 'í' | 'ì' | 'î' | 'ï' => 'i',
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' | 'Ō' | 'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ō' => 'o',
+            'Ú' | 'Ù' | 'Û' | 'Ü' | 'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'Ç' | 'ç' => 'c',
+            'Ñ' | 'ñ' => 'n',
+            other => {
+                for lc in other.to_lowercase() {
+                    if lc.is_alphanumeric() {
+                        out.push(lc);
+                        prev_space = false;
+                    } else if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                }
+                continue;
+            }
+        };
+        if c == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WikiCatalogData {
@@ -33,6 +195,8 @@ pub struct WikiSearchItem {
     pub id: String,
     pub kind: String,
     pub name: String,
+    #[serde(default)]
+    pub name_pt: Option<String>,
     pub role: Option<String>,
     pub owner: Option<String>,
     pub rarity: Option<String>,
@@ -324,12 +488,15 @@ pub fn normalize_wiki_data(
 pub struct WikiCatalog {
     cache_path: PathBuf,
     data: Arc<RwLock<WikiCatalogData>>,
+    pt_br: PtBrDictionary,
     http: reqwest::Client,
 }
 
 impl WikiCatalog {
     pub fn new(cache_path: PathBuf) -> Self {
         let initial = load_from_disk(&cache_path).unwrap_or_default();
+        let override_path = cache_path.parent().map(|p| p.join("pt-br-override.json"));
+        let pt_br = PtBrDictionary::load(override_path.as_deref());
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -337,8 +504,63 @@ impl WikiCatalog {
         Self {
             cache_path,
             data: Arc::new(RwLock::new(initial)),
+            pt_br,
             http,
         }
+    }
+
+    pub fn official_pt_name(&self, kind: &str, id: &str, name_en: &str) -> Option<String> {
+        self.pt_br.lookup_name(kind, id, name_en)
+    }
+
+    pub fn official_pt_entry(
+        &self,
+        kind: &str,
+        id: &str,
+        name_en: &str,
+    ) -> (Option<String>, Option<String>) {
+        (
+            self.pt_br.lookup_name(kind, id, name_en),
+            self.pt_br.lookup_description(kind, id, name_en),
+        )
+    }
+
+    pub async fn expand_search_terms(&self, query: &str) -> Vec<String> {
+        let nq = normalize_search_text(query);
+        if nq.is_empty() {
+            return Vec::new();
+        }
+        let guard = self.data.read().await;
+        let mut terms: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let buckets: &[(&str, &HashMap<String, Value>)] = &[
+            ("perk", &guard.perks),
+            ("character", &guard.characters),
+            ("item", &guard.items),
+            ("addon", &guard.addons),
+            ("offering", &guard.offerings),
+        ];
+        for (kind, map) in buckets {
+            for (id, entry) in *map {
+                let name = entry
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id)
+                    .replace('\u{00a0}', " ")
+                    .trim()
+                    .to_string();
+                if let Some(pt_name) = self.pt_br.lookup_name(kind, id, &name) {
+                    let n_pt = normalize_search_text(&pt_name);
+                    if nq.split_whitespace().all(|t| n_pt.contains(t)) {
+                        let key = name.to_ascii_lowercase();
+                        if seen.insert(key) {
+                            terms.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        terms
     }
 
     pub async fn get_data(&self) -> WikiCatalogData {
@@ -492,7 +714,7 @@ impl WikiCatalog {
         limit: usize,
     ) -> Vec<WikiSearchItem> {
         let guard = self.data.read().await;
-        let q = query.trim().to_ascii_lowercase();
+        let q = normalize_search_text(query);
         let mut results = Vec::new();
         let mut seen_chars: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -539,6 +761,8 @@ impl WikiCatalog {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or(id)
+                    .replace('\u{00a0}', " ")
+                    .trim()
                     .to_string();
                 if *kind == "character" {
                     let dedup_key = name.trim().to_ascii_lowercase();
@@ -546,6 +770,7 @@ impl WikiCatalog {
                         continue;
                     }
                 }
+                let name_pt = self.pt_br.lookup_name(kind, id, &name);
                 let role = entry
                     .get("role")
                     .and_then(|v| v.as_str())
@@ -574,6 +799,9 @@ impl WikiCatalog {
                         }
                     }
                 }
+                let owner_pt = owner
+                    .as_deref()
+                    .and_then(|o| self.pt_br.lookup_name("character", o, o));
                 let desc = entry
                     .get("description")
                     .and_then(|v| v.as_str())
@@ -581,13 +809,15 @@ impl WikiCatalog {
                     .to_string();
 
                 if !q.is_empty() {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        name.to_ascii_lowercase(),
-                        id.to_ascii_lowercase(),
-                        owner.as_deref().unwrap_or("").to_ascii_lowercase(),
-                        desc.to_ascii_lowercase()
-                    );
+                    let hay = normalize_search_text(&format!(
+                        "{} {} {} {} {} {}",
+                        name,
+                        name_pt.as_deref().unwrap_or(""),
+                        id,
+                        owner.as_deref().unwrap_or(""),
+                        owner_pt.as_deref().unwrap_or(""),
+                        desc
+                    ));
                     if !q.split_whitespace().all(|term| hay.contains(term)) {
                         continue;
                     }
@@ -597,6 +827,7 @@ impl WikiCatalog {
                     id: id.clone(),
                     kind: (*kind).to_string(),
                     name,
+                    name_pt,
                     role,
                     owner,
                     rarity: entry
@@ -767,5 +998,44 @@ mod tests {
         let formatted = format_wiki_description(Some(desc), Some(&tunables));
         assert!(formatted.contains("Exausto (Exhausted)"));
         assert!(formatted.contains("50%/60%"));
+    }
+
+    #[test]
+    fn searches_and_resolves_official_pt_br_names_without_accents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("wiki.json");
+        let data = normalize_wiki_data(
+            &json!({
+                "DeadHard": { "name": "Dead Hard", "role": "survivor", "description": "Dash." },
+                "OpenHanded": { "name": "Open-Handed", "role": "survivor", "description": "Aura." }
+            }),
+            &json!({}),
+            &json!({}),
+            &json!({}),
+            &json!({
+                "0": { "id": "Huntress", "name": "The Huntress", "role": "killer" }
+            }),
+        );
+        save_to_disk(&cache, &data).unwrap();
+        let catalog = WikiCatalog::new(cache);
+
+        let res = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(catalog.search("mao aberta", Some("perk"), None, 10));
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].name, "Open-Handed");
+        assert_eq!(res[0].name_pt.as_deref(), Some("Mão Aberta"));
+
+        let res_killer = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(catalog.search("cacadora", Some("character"), None, 10));
+        assert_eq!(res_killer.len(), 1);
+        assert_eq!(res_killer[0].name, "The Huntress");
+        assert_eq!(res_killer[0].name_pt.as_deref(), Some("A Caçadora"));
+
+        let expanded = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(catalog.expand_search_terms("duro na queda"));
+        assert!(expanded.contains(&"Dead Hard".to_string()));
     }
 }

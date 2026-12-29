@@ -345,6 +345,7 @@ export interface WikiSearchItem {
   id: string;
   kind: string;
   name: string;
+  name_pt?: string | null;
   role?: string | null;
   owner?: string | null;
   rarity?: string | null;

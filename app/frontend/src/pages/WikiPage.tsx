@@ -233,8 +233,8 @@ export function WikiPage({ wikiLang, onWikiLangChange, onOpenWiki }: Props) {
           style={{ flex: 2, minWidth: "180px" }}
           placeholder={
             activeCatMeta
-              ? `Buscar em ${wikiLang === "pt-br" ? activeCatMeta.titlePt : activeCatMeta.titleEn}...`
-              : "Buscar em toda a Wiki (perk, add-on, item, oferenda, killer)..."
+              ? `Buscar em ${wikiLang === "pt-br" ? activeCatMeta.titlePt : activeCatMeta.titleEn} (PT-BR ou EN)...`
+              : "Buscar em toda a Wiki em português ou inglês (perk, add-on, item, oferenda, killer)..."
           }
           value={query}
           onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
@@ -308,8 +308,15 @@ export function WikiPage({ wikiLang, onWikiLangChange, onOpenWiki }: Props) {
                   )}
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ fontWeight: 750, fontSize: "12.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {it.name}
+                      {wikiLang === "pt-br" && it.name_pt && it.name_pt.toLowerCase() !== it.name.toLowerCase()
+                        ? it.name_pt
+                        : it.name}
                     </div>
+                    {wikiLang === "pt-br" && it.name_pt && it.name_pt.toLowerCase() !== it.name.toLowerCase() && (
+                      <div class="muted" style={{ fontSize: "10.5px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {it.name}
+                      </div>
+                    )}
                     <div style={{ display: "flex", gap: "4px", marginTop: "3px", flexWrap: "wrap" }}>
                       <span class="bar-badge">{labelKind(it.kind, wikiLang)}</span>
                       {it.role && it.role !== "shared" && (
