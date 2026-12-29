@@ -348,6 +348,7 @@ export interface WikiSearchItem {
   name_pt?: string | null;
   role?: string | null;
   owner?: string | null;
+  owner_pt?: string | null;
   rarity?: string | null;
   description: string;
   image?: string | null;

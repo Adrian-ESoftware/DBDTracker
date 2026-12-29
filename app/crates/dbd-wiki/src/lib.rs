@@ -199,6 +199,8 @@ pub struct WikiSearchItem {
     pub name_pt: Option<String>,
     pub role: Option<String>,
     pub owner: Option<String>,
+    #[serde(default)]
+    pub owner_pt: Option<String>,
     pub rarity: Option<String>,
     pub description: String,
     pub image: Option<String>,
@@ -494,9 +496,10 @@ pub struct WikiCatalog {
 
 impl WikiCatalog {
     pub fn new(cache_path: PathBuf) -> Self {
-        let initial = load_from_disk(&cache_path).unwrap_or_default();
+        let mut initial = load_from_disk(&cache_path).unwrap_or_default();
         let override_path = cache_path.parent().map(|p| p.join("pt-br-override.json"));
         let pt_br = PtBrDictionary::load(override_path.as_deref());
+        enrich_catalog_with_pt_br(&mut initial, &pt_br);
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -510,7 +513,15 @@ impl WikiCatalog {
     }
 
     pub fn official_pt_name(&self, kind: &str, id: &str, name_en: &str) -> Option<String> {
-        self.pt_br.lookup_name(kind, id, name_en)
+        self.pt_br
+            .lookup_name(kind, id, name_en)
+            .or_else(|| {
+                if kind == "power" {
+                    self.pt_br.lookup_name("item", id, name_en)
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn official_pt_entry(
@@ -519,10 +530,18 @@ impl WikiCatalog {
         id: &str,
         name_en: &str,
     ) -> (Option<String>, Option<String>) {
-        (
-            self.pt_br.lookup_name(kind, id, name_en),
-            self.pt_br.lookup_description(kind, id, name_en),
-        )
+        let n = self.official_pt_name(kind, id, name_en);
+        let d = self
+            .pt_br
+            .lookup_description(kind, id, name_en)
+            .or_else(|| {
+                if kind == "power" {
+                    self.pt_br.lookup_description("item", id, name_en)
+                } else {
+                    None
+                }
+            });
+        (n, d)
     }
 
     pub async fn expand_search_terms(&self, query: &str) -> Vec<String> {
@@ -616,8 +635,9 @@ impl WikiCatalog {
 
         match res {
             Ok((perks, addons, items, offerings, characters)) => {
-                let normalized =
+                let mut normalized =
                     normalize_wiki_data(&perks, &addons, &items, &offerings, &characters);
+                enrich_catalog_with_pt_br(&mut normalized, &self.pt_br);
                 let _ = save_to_disk(&self.cache_path, &normalized);
                 *self.data.write().await = normalized.clone();
                 normalized
@@ -830,6 +850,7 @@ impl WikiCatalog {
                     name_pt,
                     role,
                     owner,
+                    owner_pt,
                     rarity: entry
                         .get("rarity")
                         .and_then(|v| v.as_str())
@@ -844,7 +865,7 @@ impl WikiCatalog {
         }
 
         results.sort_by(|a, b| a.name.cmp(&b.name));
-        results.truncate(limit.clamp(1, 300));
+        results.truncate(limit.clamp(1, 2000));
         results
     }
 }
@@ -913,6 +934,32 @@ fn resolve_killer_by_power_id(power_id: &str, characters: &HashMap<String, Value
         }
     }
     None
+}
+
+fn enrich_catalog_with_pt_br(data: &mut WikiCatalogData, pt_br: &PtBrDictionary) {
+    let buckets: [(&str, &mut HashMap<String, Value>); 5] = [
+        ("perk", &mut data.perks),
+        ("addon", &mut data.addons),
+        ("item", &mut data.items),
+        ("offering", &mut data.offerings),
+        ("character", &mut data.characters),
+    ];
+    for (kind, map) in buckets {
+        for (id, entry) in map.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                let name_en = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id)
+                    .replace('\u{00a0}', " ")
+                    .trim()
+                    .to_string();
+                if let Some(pt_name) = pt_br.lookup_name(kind, id, &name_en) {
+                    obj.insert("name_pt".to_string(), Value::String(pt_name));
+                }
+            }
+        }
+    }
 }
 
 fn load_from_disk(path: &PathBuf) -> Option<WikiCatalogData> {

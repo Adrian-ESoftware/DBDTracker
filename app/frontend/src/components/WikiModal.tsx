@@ -41,7 +41,8 @@ export function WikiModal({
   const entry = target ? lookupWiki(wikiIndex, target.kind, target.id) : null;
   const resolvedKind = (entry?.kind || target?.kind || "perk") as any;
   const titleEn = target ? entry?.name || cleanFallbackName(target.id) : "";
-  const descEn = entry?.description || "";
+  const titlePtOfficial = entry?.name_pt || "";
+  const descEn = entry?.description || entry?.bio || "";
   const itemId = entry?.id || target?.id || "";
 
   useEffect(() => {
@@ -87,9 +88,13 @@ export function WikiModal({
   const img = resolveAssetImage(wikiIndex, assets, resolvedKind, target.id);
   const ownerName = resolveEntryOwner(wikiIndex, entry);
   const rClass = rarityClass(entry?.rarity);
+  const resolvedPtName =
+    (wikiLang === "pt-br" && (translated?.name || titlePtOfficial)) || "";
   const displayTitle =
-    wikiLang === "pt-br" && translated?.name && translated.name.toLowerCase() !== titleEn.toLowerCase()
-      ? `${translated.name} (${titleEn})`
+    wikiLang === "pt-br" &&
+    resolvedPtName &&
+    resolvedPtName.toLowerCase() !== titleEn.toLowerCase()
+      ? `${resolvedPtName} (${titleEn})`
       : titleEn;
   const displayDesc =
     wikiLang === "pt-br" && translated?.description

@@ -150,12 +150,16 @@ export function WikiPage({ wikiLang, onWikiLangChange, onOpenWiki }: Props) {
 
   const ownerOptions = useMemo(() => {
     if (selectedCat !== "addon") return [];
-    const set = new Set<string>();
+    const map = new Map<string, string>();
     for (const it of items) {
-      if (it.owner) set.add(it.owner);
+      if (it.owner) {
+        const label =
+          wikiLang === "pt-br" && it.owner_pt ? it.owner_pt : it.owner;
+        map.set(it.owner, label);
+      }
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [items, selectedCat]);
+    return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  }, [items, selectedCat, wikiLang]);
 
   const filteredItems = useMemo(() => {
     if (ownerFilter === "all") return items;
@@ -252,9 +256,9 @@ export function WikiPage({ wikiLang, onWikiLangChange, onOpenWiki }: Props) {
                 onChange={(e) => setOwnerFilter((e.target as HTMLSelectElement).value)}
               >
                 <option value="all">Todos os Assassinos</option>
-                {ownerOptions.map((o) => (
-                  <option key={o} value={o}>
-                    {o}
+                {ownerOptions.map(([val, label]) => (
+                  <option key={val} value={val}>
+                    {label}
                   </option>
                 ))}
               </select>
@@ -322,7 +326,11 @@ export function WikiPage({ wikiLang, onWikiLangChange, onOpenWiki }: Props) {
                       {it.role && it.role !== "shared" && (
                         <span class="bar-badge">{labelRole(it.role, wikiLang)}</span>
                       )}
-                      {it.owner && <span class="bar-badge">{it.owner}</span>}
+                      {it.owner && (
+                        <span class="bar-badge">
+                          {wikiLang === "pt-br" && it.owner_pt ? it.owner_pt : it.owner}
+                        </span>
+                      )}
                       {it.rarity && it.rarity !== "none" && (
                         <span class={`bar-badge ${rClass}`}>{labelRarity(it.rarity, wikiLang)}</span>
                       )}
