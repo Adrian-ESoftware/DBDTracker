@@ -12,6 +12,7 @@ const TRICKY_BASE: &str = "https://dbd.tricky.lol/api";
 const BHVR_ASSET_BASE: &str = "https://assets.live.bhvraccount.com";
 const CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const EMBEDDED_PT_BR_JSON: &str = include_str!("../data/pt-br.json");
+const EMBEDDED_PT_BR_DESCS_JSON: &str = include_str!("../data/pt-br-descriptions.json");
 
 #[derive(Debug, Clone, Default)]
 pub struct PtBrDictionary {
@@ -27,6 +28,9 @@ impl PtBrDictionary {
         if let Ok(val) = serde_json::from_str::<Value>(EMBEDDED_PT_BR_JSON) {
             dict.merge_value(&val);
         }
+        if let Ok(val) = serde_json::from_str::<Value>(EMBEDDED_PT_BR_DESCS_JSON) {
+            dict.merge_descriptions_value(&val);
+        }
         if let Some(p) = override_path {
             if let Ok(raw) = fs::read_to_string(p) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -35,6 +39,40 @@ impl PtBrDictionary {
             }
         }
         dict
+    }
+
+    fn merge_descriptions_value(&mut self, val: &Value) {
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        let categories = [
+            ("perks", "perk"),
+            ("addons", "addon"),
+            ("items", "item"),
+            ("offerings", "offering"),
+            ("characters", "character"),
+            ("powers", "power"),
+        ];
+        for (plural, singular) in categories {
+            if let Some(map_obj) = obj.get(plural).and_then(|v| v.as_object()) {
+                for (k, v) in map_obj {
+                    let nk = normalize_search_text(k);
+                    if nk.is_empty() {
+                        continue;
+                    }
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            self.by_kind_descs
+                                .entry(singular.to_string())
+                                .or_default()
+                                .insert(nk.clone(), clean.to_string());
+                            self.descriptions.insert(nk, clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn merge_value(&mut self, val: &Value) {
@@ -717,6 +755,7 @@ impl WikiCatalog {
                 ("q", trimmed),
             ])
             .header("User-Agent", "DBD-Tracker-Overlay")
+            .timeout(std::time::Duration::from_secs(6))
             .send()
             .await?;
 
@@ -745,6 +784,7 @@ impl WikiCatalog {
             .get("https://api.mymemory.translated.net/get")
             .query(&[("q", trimmed), ("langpair", "en|pt-BR")])
             .header("User-Agent", "DBD-Tracker-Overlay")
+            .timeout(std::time::Duration::from_secs(6))
             .send()
             .await?;
 
@@ -987,6 +1027,11 @@ fn enrich_catalog_with_pt_br(data: &mut WikiCatalogData, pt_br: &PtBrDictionary)
     for (kind, map) in buckets {
         for (id, entry) in map.iter_mut() {
             if let Some(obj) = entry.as_object_mut() {
+                let entry_id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id)
+                    .to_string();
                 let name_en = obj
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -994,8 +1039,14 @@ fn enrich_catalog_with_pt_br(data: &mut WikiCatalogData, pt_br: &PtBrDictionary)
                     .replace('\u{00a0}', " ")
                     .trim()
                     .to_string();
-                if let Some(pt_name) = pt_br.lookup_name(kind, id, &name_en) {
+                if let Some(pt_name) = pt_br.lookup_name(kind, &entry_id, &name_en) {
                     obj.insert("name_pt".to_string(), Value::String(pt_name));
+                }
+                if let Some(pt_desc) = pt_br
+                    .lookup_description(kind, &entry_id, &name_en)
+                    .or_else(|| pt_br.lookup_description(kind, id, &name_en))
+                {
+                    obj.insert("description_pt".to_string(), Value::String(pt_desc));
                 }
             }
         }

@@ -44,6 +44,7 @@ export function WikiModal({
   const titleEn = target ? entry?.name || cleanFallbackName(target.id) : "";
   const titlePtOfficial = entry?.name_pt || "";
   const descEn = entry?.description || entry?.bio || "";
+  const descPtSaved = entry?.description_pt || "";
   const itemId = entry?.id || target?.id || "";
 
   useEffect(() => {
@@ -61,6 +62,12 @@ export function WikiModal({
   useEffect(() => {
     if (!target || wikiLang !== "pt-br" || !descEn) {
       setTranslated(null);
+      setTranslating(false);
+      setTranslateError(null);
+      return;
+    }
+    if (descPtSaved) {
+      setTranslated({ name: titlePtOfficial || titleEn, description: descPtSaved });
       setTranslating(false);
       setTranslateError(null);
       return;
@@ -91,7 +98,7 @@ export function WikiModal({
     return () => {
       cancelled = true;
     };
-  }, [target, wikiLang, itemId, descEn]);
+  }, [target, wikiLang, itemId, descEn, descPtSaved, titlePtOfficial, titleEn]);
 
   if (!target) return null;
 
@@ -107,8 +114,8 @@ export function WikiModal({
       ? `${resolvedPtName} (${titleEn})`
       : titleEn;
   const displayDesc =
-    wikiLang === "pt-br" && translated?.description
-      ? translated.description
+    wikiLang === "pt-br" && (descPtSaved || translated?.description)
+      ? descPtSaved || translated?.description || ""
       : descEn ||
         `<span class="muted">Descrição detalhada não encontrada no catálogo para <b>${target.id}</b>.</span>`;
 
