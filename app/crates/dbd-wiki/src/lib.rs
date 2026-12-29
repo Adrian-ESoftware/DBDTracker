@@ -649,11 +649,7 @@ impl WikiCatalog {
         }
     }
 
-    pub async fn translate_to_pt(
-        &self,
-        name: &str,
-        html_desc: &str,
-    ) -> anyhow::Result<(String, String)> {
+    pub async fn translate_description_to_pt(&self, html_desc: &str) -> anyhow::Result<String> {
         let mut tags: Vec<String> = Vec::new();
         static RE_HTML_TAG: OnceLock<Regex> = OnceLock::new();
         let re_tag = RE_HTML_TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
@@ -665,10 +661,7 @@ impl WikiCatalog {
             })
             .into_owned();
 
-        let (name_pt, raw_desc_pt) = tokio::try_join!(
-            self.translate_segment(name),
-            self.translate_segment(&masked_desc),
-        )?;
+        let raw_desc_pt = self.translate_segment(&masked_desc).await?;
 
         static RE_PLACEHOLDER: OnceLock<Regex> = OnceLock::new();
         let re_ph = RE_PLACEHOLDER.get_or_init(|| Regex::new(r"\[\[\s*(\d+)\s*\]\]").unwrap());
@@ -683,8 +676,19 @@ impl WikiCatalog {
             })
             .into_owned();
 
-        let polished_name = polish_dbd_pt_glossary(name_pt.trim());
-        let polished_desc = polish_dbd_pt_glossary(restored_desc.trim());
+        Ok(polish_dbd_pt_glossary(restored_desc.trim()))
+    }
+
+    pub async fn translate_to_pt(
+        &self,
+        name: &str,
+        html_desc: &str,
+    ) -> anyhow::Result<(String, String)> {
+        let polished_desc = self.translate_description_to_pt(html_desc).await?;
+        let polished_name = match self.translate_segment(name).await {
+            Ok(n) => polish_dbd_pt_glossary(n.trim()),
+            Err(_) => name.trim().to_string(),
+        };
         Ok((polished_name, polished_desc))
     }
 
@@ -693,6 +697,15 @@ impl WikiCatalog {
         if trimmed.is_empty() {
             return Ok(String::new());
         }
+        // Primary: Google Translate gtx endpoint
+        if let Ok(out) = self.translate_via_google(trimmed).await {
+            return Ok(out);
+        }
+        // Fallback: MyMemory API if Google rate-limits or fails
+        self.translate_via_mymemory(trimmed).await
+    }
+
+    async fn translate_via_google(&self, trimmed: &str) -> anyhow::Result<String> {
         let resp = self
             .http
             .get("https://translate.googleapis.com/translate_a/single")
@@ -708,7 +721,7 @@ impl WikiCatalog {
             .await?;
 
         if !resp.status().is_success() {
-            anyhow::bail!("HTTP {}", resp.status());
+            anyhow::bail!("Google Translate HTTP {}", resp.status());
         }
 
         let val: Value = resp.json().await?;
@@ -721,7 +734,34 @@ impl WikiCatalog {
             }
         }
         if out.trim().is_empty() {
-            anyhow::bail!("Tradução vazia");
+            anyhow::bail!("Google Translate retornou vazio");
+        }
+        Ok(out)
+    }
+
+    async fn translate_via_mymemory(&self, trimmed: &str) -> anyhow::Result<String> {
+        let resp = self
+            .http
+            .get("https://api.mymemory.translated.net/get")
+            .query(&[("q", trimmed), ("langpair", "en|pt-BR")])
+            .header("User-Agent", "DBD-Tracker-Overlay")
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            anyhow::bail!("MyMemory HTTP {}", resp.status());
+        }
+
+        let val: Value = resp.json().await?;
+        let out = val
+            .get("responseData")
+            .and_then(|v| v.get("translatedText"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if out.is_empty() {
+            anyhow::bail!("MyMemory retornou vazio");
         }
         Ok(out)
     }

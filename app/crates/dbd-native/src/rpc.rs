@@ -291,26 +291,38 @@ pub async fn dispatch(state: Arc<AppState>, req: RpcPayload) -> anyhow::Result<V
                 return Ok(json!({ "name": n, "description": d, "cached": true, "official": true }));
             }
             if let Ok(Some((cached_n, cached_d))) = state.db.lock().unwrap().get_wiki_translation(kind, id, "pt-br") {
-                let final_n = official_name.clone().unwrap_or(cached_n);
-                let final_d = official_desc.clone().unwrap_or(cached_d);
-                if official_name.is_some() || official_desc.is_some() {
-                    let _ = state.db.lock().unwrap().save_wiki_translation(kind, id, "pt-br", &final_n, &final_d);
+                let stale_en = !desc.trim().is_empty() && cached_d.trim() == desc.trim();
+                if !stale_en && !cached_d.trim().is_empty() {
+                    let final_n = official_name.clone().unwrap_or(cached_n);
+                    let final_d = official_desc.clone().unwrap_or(cached_d);
+                    if official_name.is_some() || official_desc.is_some() {
+                        let _ = state.db.lock().unwrap().save_wiki_translation(kind, id, "pt-br", &final_n, &final_d);
+                    }
+                    return Ok(json!({
+                        "name": final_n,
+                        "description": final_d,
+                        "cached": true,
+                        "official": official_name.is_some()
+                    }));
                 }
-                return Ok(json!({
-                    "name": final_n,
-                    "description": final_d,
-                    "cached": true,
-                    "official": official_name.is_some()
-                }));
             }
-            let (auto_n, auto_d) = state.wiki.translate_to_pt(name, desc).await?;
-            let final_n = official_name.clone().unwrap_or(auto_n);
-            let final_d = official_desc.clone().unwrap_or(auto_d);
-            let _ = state
-                .db
-                .lock()
-                .unwrap()
-                .save_wiki_translation(kind, id, "pt-br", &final_n, &final_d);
+            let (final_n, final_d) = if let Some(off_n) = official_name.clone() {
+                let d = match official_desc {
+                    Some(off_d) => off_d,
+                    None => state.wiki.translate_description_to_pt(desc).await?,
+                };
+                (off_n, d)
+            } else {
+                let (auto_n, auto_d) = state.wiki.translate_to_pt(name, desc).await?;
+                (auto_n, official_desc.unwrap_or(auto_d))
+            };
+            if !final_d.trim().is_empty() && final_d.trim() != desc.trim() {
+                let _ = state
+                    .db
+                    .lock()
+                    .unwrap()
+                    .save_wiki_translation(kind, id, "pt-br", &final_n, &final_d);
+            }
             Ok(json!({
                 "name": final_n,
                 "description": final_d,

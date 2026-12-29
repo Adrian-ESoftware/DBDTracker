@@ -37,6 +37,7 @@ export function WikiModal({
   const [inspection, setInspection] = useState<EntityInspection | null>(null);
   const [translated, setTranslated] = useState<{ name: string; description: string } | null>(null);
   const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
 
   const entry = target ? lookupWiki(wikiIndex, target.kind, target.id) : null;
   const resolvedKind = (entry?.kind || target?.kind || "perk") as any;
@@ -61,19 +62,28 @@ export function WikiModal({
     if (!target || wikiLang !== "pt-br" || !descEn) {
       setTranslated(null);
       setTranslating(false);
+      setTranslateError(null);
       return;
     }
     let cancelled = false;
     setTranslating(true);
+    setTranslateError(null);
     api
       .translateWikiItem(resolvedKind, itemId, titleEn, descEn)
       .then((res) => {
         if (!cancelled) {
-          setTranslated({ name: res.name, description: res.description });
+          if (res?.description) {
+            setTranslated({ name: res.name, description: res.description });
+          } else {
+            setTranslateError("Tradução retornou vazia.");
+          }
         }
       })
-      .catch(() => {
-        if (!cancelled) setTranslated(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setTranslated(null);
+          setTranslateError(err?.message || "Falha ao traduzir descrição.");
+        }
       })
       .finally(() => {
         if (!cancelled) setTranslating(false);
@@ -169,6 +179,11 @@ export function WikiModal({
           {translating && (
             <div class="muted" style={{ fontSize: "10.5px", marginBottom: "6px" }}>
               Traduzindo para Português (BR)...
+            </div>
+          )}
+          {!translating && translateError && wikiLang === "pt-br" && (
+            <div style={{ fontSize: "10.5px", marginBottom: "6px", color: "#f59e0b" }}>
+              Não foi possível traduzir agora ({translateError}). Exibindo texto original.
             </div>
           )}
           <div dangerouslySetInnerHTML={{ __html: displayDesc }} />
